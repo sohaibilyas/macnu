@@ -74,6 +74,7 @@ struct MenuIcon {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ActivationRequest {
+    item_id: Option<String>,
     window_id: u32,
     owner: String,
     label: String,
@@ -94,6 +95,7 @@ struct ActivationRequest {
 impl From<MenuIcon> for ActivationRequest {
     fn from(icon: MenuIcon) -> Self {
         Self {
+            item_id: icon.item_id,
             window_id: icon.window_id,
             owner: icon.owner,
             label: icon.label,
@@ -171,6 +173,12 @@ struct MenuCacheEntry {
 }
 
 impl MenuCacheEntry {
+    // A shared menu bar host can add or remove controls without changing
+    // any WindowServer IDs. Reconcile on user demand, keeping idle scans rare.
+    fn is_fresh_for_open(&self, menu_signature: u64) -> bool {
+        self.is_fresh(menu_signature) && self.refreshed_at.elapsed() < Duration::from_secs(3)
+    }
+
     fn is_fresh(&self, menu_signature: u64) -> bool {
         // Geometry uncertainty is not a change notification. Keep a stable
         // catalog warm; native activation still validates the live target.
@@ -1799,7 +1807,7 @@ fn fresh_cached_menu_icons(
 }
 
 fn response_is_cacheable(response: &MenuResponse) -> bool {
-    !response.accessibility_denied && response.error.is_none()
+    !response.icons.is_empty() && !response.accessibility_denied && response.error.is_none()
 }
 
 fn is_current_process_icon(icon: &MenuIcon) -> bool {
@@ -1947,7 +1955,7 @@ fn active_display_menu_icons(
             let entry = responses.get(&display_id);
             (
                 entry.map(|cached| cached.response.clone()),
-                entry.is_some_and(|cached| !cached.is_fresh(menu_signature)),
+                entry.is_some_and(|cached| !cached.is_fresh_for_open(menu_signature)),
             )
         })?;
     Ok(ActiveDisplayCache {
@@ -7179,7 +7187,10 @@ mod tests {
 
     #[test]
     fn activation_request_preserves_stable_identifier() {
-        let request = ActivationRequest::from(icon("stable-item-id"));
+        let mut selected = icon("stable-item-id");
+        selected.item_id = Some("stable-shortcut-id".to_string());
+        let request = ActivationRequest::from(selected);
+        assert_eq!(request.item_id.as_deref(), Some("stable-shortcut-id"));
         assert_eq!(
             request.activation_identifier.as_deref(),
             Some("stable-item-id")
@@ -7311,6 +7322,27 @@ mod tests {
         catalog.screen_capture_denied = true;
 
         assert!(response_is_cacheable(&catalog));
+    }
+
+    #[test]
+    fn opening_reconciles_hidden_items_without_increasing_idle_scans() {
+        let mut entry = MenuCacheEntry {
+            response: response(),
+            refreshed_at: Instant::now(),
+            menu_signature: 99,
+        };
+        assert!(entry.is_fresh_for_open(99));
+        assert!(!entry.is_fresh_for_open(100));
+        entry.refreshed_at = Instant::now() - Duration::from_secs(4);
+        assert!(!entry.is_fresh_for_open(99));
+        assert!(entry.is_fresh(99));
+    }
+
+    #[test]
+    fn empty_scan_cannot_replace_a_warm_catalog() {
+        let mut empty = response();
+        empty.icons.clear();
+        assert!(!response_is_cacheable(&empty));
     }
 
     #[test]

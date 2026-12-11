@@ -66,6 +66,7 @@ func statusPopupIsOpen(
             0, max(window.bounds.minX - anchor.x, anchor.x - window.bounds.maxX)
         )
         return horizontalDistance <= 48 && window.bounds.minY <= anchor.y + 100
+            && window.bounds.minY >= anchor.y - 12
             && (window.pid == itemPID || window.layer > 0)
     }
 }
@@ -89,4 +90,24 @@ struct OverflowCollapseConditions {
 func overflowCollapseShouldWait(_ conditions: OverflowCollapseConditions) -> Bool {
     conditions.menuOpen || conditions.launcherActive
         || conditions.mouseDown || conditions.pointerInMenuBar
+}
+
+/// Remember only a new, anchored popup. Prefer the app's own window over
+/// floating host windows and refuse ambiguous matches.
+func openedStatusPopup(windows: [OnScreenWindow], baseline: Set<CGWindowID>,
+                       itemPID: pid_t, anchor: CGPoint) -> OnScreenWindow? {
+    let matches = windows.filter {
+        statusPopupIsOpen(windows: [$0], baseline: baseline, itemPID: itemPID, anchor: anchor)
+    }
+    let owned = matches.filter { $0.pid == itemPID }
+    let candidates = owned.isEmpty ? matches : owned
+    return candidates.count == 1 ? candidates[0] : nil
+}
+
+func trackedPopupIsVisible(_ popup: OnScreenWindow, in windows: [OnScreenWindow]) -> Bool {
+    windows.contains {
+        $0.id == popup.id && $0.pid == popup.pid && $0.layer == popup.layer
+            && abs($0.bounds.minY - popup.bounds.minY) <= 16
+            && $0.bounds.intersects(popup.bounds)
+    }
 }

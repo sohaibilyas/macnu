@@ -4,6 +4,42 @@ import XCTest
 @testable import MacnuNative
 
 final class CatalogTests: XCTestCase {
+    func testHostOnlyItemSurvivesWithoutExtrasOrSemanticActions() {
+        let hidden = candidate(frame: CGRect(x: 853, y: 4.5, width: 36, height: 24), actions: [])
+        let items = mergingHostedCandidates([], hosted: [hidden, hidden])
+        XCTAssertEqual(items.count, 1)
+        XCTAssertTrue(items[0].isHosted)
+        XCTAssertTrue(items[0].actions.isEmpty)
+    }
+
+    func testHostAndProxyShareOneRowAndPreservePersonalization() {
+        let frame = CGRect(x: 853, y: 4.5, width: 36, height: 24)
+        let proxy = candidate(label: "Drive", identifier: "sync", frame: frame)
+        let child = candidate(element: AXUIElementCreateApplication(888), frame: frame)
+        let rows = mergingHostedCandidates([proxy], hosted: [child])
+        XCTAssertEqual(rows.count, 1)
+        XCTAssertEqual(rows[0].identifier, "sync")
+        XCTAssertEqual(rows[0].label, "Drive")
+        XCTAssertTrue(CFEqual(rows[0].hostedChild, child.element))
+        XCTAssertFalse(mergingHostedCandidates([proxy], hosted: [])[0].isHosted)
+    }
+
+    func testStackedHostItemsStayDistinctAcrossOwnersAndDisplays() {
+        let frame = CGRect(x: 853, y: 4.5, width: 36, height: 24)
+        let proxy = candidate(frame: frame)
+        let first = candidate(element: AXUIElementCreateApplication(888), label: "First", frame: frame)
+        let second = candidate(element: AXUIElementCreateApplication(889), label: "Second", frame: frame)
+        let other = candidate(pid: 101, frame: frame)
+        let external = candidate(frame: frame.offsetBy(dx: 1512, dy: 0))
+        let rows = mergingHostedCandidates([proxy, other], hosted: [first, second, external])
+        XCTAssertEqual(rows.count, 4)
+        XCTAssertEqual(rows.filter { $0.isHosted }.count, 3)
+        let displays = [CGRect(x: 0, y: 0, width: 1512, height: 982),
+                        CGRect(x: 1512, y: 0, width: 1512, height: 982)]
+        let local = catalogCandidates(rows, targetDisplay: displays[0], displays: displays)
+        XCTAssertEqual(Set(local.filter { $0.pid == proxy.pid }.map(\.label)), ["First", "Second"])
+    }
+
     func testPinnedArtworkCacheReusesPixelsAndInvalidatesChangedFiles() {
         var cache = PinnedArtworkCache(lifetime: 60, capacity: 2)
         var loads = 0

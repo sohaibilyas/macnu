@@ -32,6 +32,8 @@ struct AccessibilityCandidate {
     let role: String?
     let frame: CGRect
     let actions: Set<String>
+    var hostedChild: AXUIElement?
+    var isHosted: Bool { hostedChild != nil }
 }
 
 private struct MenuIcon: Codable {
@@ -55,6 +57,7 @@ private struct MenuIcon: Codable {
 }
 
 private struct ActivationRequest: Codable {
+    let itemId: String?
     let windowId: UInt32
     let owner: String
     let label: String
@@ -112,8 +115,12 @@ private struct LiveMenuAction {
 }
 
 private struct ActivationSession {
-    let menuWindowID: CGWindowID?
-    let anchor: CGPoint
+    let menuWindow: MenuWindow?
+    let id = UUID()
+    let started = ProcessInfo.processInfo.systemUptime
+    let popup: OnScreenWindow
+    let requestKey: String?
+    let itemId: String?
     let baselineWindowIDs: Set<CGWindowID>
     let accessibilityCandidate: AccessibilityCandidate?
     let accessibilityAction: String?
@@ -124,7 +131,7 @@ private struct ActivationSession {
 private struct AccessibilityActivationResult {
     let action: String?
     let usedProcessTargetedClick: Bool
-    let observedPopup: Bool
+    let observedPopup: OnScreenWindow?
     var usedVisibleClick: Bool = false
 
     var routeDescription: String {
@@ -459,7 +466,10 @@ private func menuWindows(
         return left.bounds.minX < right.bounds.minX
     }
 
-    guard collapseCopies else { return preferred }
+    return collapseCopies ? preferredMenuWindows(preferred) : preferred
+}
+
+private func preferredMenuWindows(_ preferred: [MenuWindow]) -> [MenuWindow] {
 
     var seen: Set<String> = []
     return preferred.filter { window in
@@ -481,6 +491,43 @@ private func menuWindows(
     }
 }
 
+// A Space change or a newly launched menu extra need not create a new
+// status-level window on systems with a shared menu bar host.
+private final class MenuEnvironment: @unchecked Sendable {
+    static let shared = MenuEnvironment()
+    private let lock = NSLock()
+    private var revision: UInt64 = 0
+    private var observers: [NSObjectProtocol] = []
+
+    private init() {
+        let center = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.activeSpaceDidChangeNotification,
+                     NSWorkspace.didLaunchApplicationNotification,
+                     NSWorkspace.didTerminateApplicationNotification,
+                     NSWorkspace.didWakeNotification] {
+            observers.append(center.addObserver(forName: name, object: nil, queue: nil) {
+                [weak self] _ in self?.invalidate()
+            })
+        }
+        observers.append(NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil, queue: nil
+        ) { [weak self] _ in self?.invalidate() })
+    }
+
+    private func invalidate() {
+        lock.lock()
+        revision &+= 1
+        lock.unlock()
+    }
+
+    var generation: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return revision
+    }
+}
+
 private func menuSignature(for displayID: CGDirectDisplayID) -> UInt64 {
     let displays = activeDisplayBounds()
     let targetDisplay = CGDisplayBounds(displayID)
@@ -495,8 +542,10 @@ private func menuSignature(for displayID: CGDirectDisplayID) -> UInt64 {
     }
 
     mix(UInt64(displayID))
+    mix(MenuEnvironment.shared.generation)
     for window in windows {
         mix(UInt64(window.id))
+        mix(window.isOnScreen ? 1 : 0)
         mix(UInt64(bitPattern: Int64(window.pid)))
         mix(Double(window.bounds.minX).bitPattern)
         mix(Double(window.bounds.minY).bitPattern)
@@ -1088,13 +1137,19 @@ private func accessibilityCandidates() -> [AccessibilityCandidate] {
         applicationCount: applications.count
     )
 
-    let operations = applications.map { snapshot in
+    let hostResults = AccessibilityScanResults(applicationCount: 1)
+    var operations = applications.map { snapshot in
         BlockOperation {
             let candidates = autoreleasepool {
                 accessibilityCandidates(for: snapshot, displays: displays)
             }
             results.store(candidates, at: snapshot.index)
         }
+    }
+    if applications.contains(where: { $0.bundleIdentifier == "com.apple.MenuBarAgent" }) {
+        operations.insert(BlockOperation {
+            hostResults.store(hostedCandidates(in: displays), at: 0)
+        }, at: 0)
     }
     accessibilityCatalogQueue.addOperations(
         operations,
@@ -1103,7 +1158,7 @@ private func accessibilityCandidates() -> [AccessibilityCandidate] {
 
     // Completion order is intentionally ignored. Preserve the original
     // NSWorkspace application order so concurrency cannot perturb the catalog.
-    return results.flattened()
+    return mergingHostedCandidates(results.flattened(), hosted: hostResults.flattened())
 }
 
 private func projectedFrame(
@@ -1491,7 +1546,7 @@ func activationWindowMatches(
     let eligibleWindowIDs = Set(windowsByID.keys)
     var proposed = strictMatches
 
-    for index in candidates.indices where proposed[index] == nil {
+    for index in candidates.indices where proposed[index] == nil && !candidates[index].isHosted {
         // Monitors can have different item orders. A hit at a projected source
         // position identifies a window, not the app that owns that window.
         guard containingDisplay(for: candidates[index].frame, in: displays) == targetDisplay else {
@@ -1793,48 +1848,20 @@ private func waitForOpenedPopup(
     since baselineWindowIDs: Set<CGWindowID>,
     targetPID: pid_t,
     anchor: CGPoint
-) -> Bool {
-    // AX actions sometimes report success without opening the status menu.
-    // Keep this bounded: the action itself is delivered immediately, and the
-    // short wait exists only to decide whether an alternate AX action is needed.
+) -> OnScreenWindow? {
     for _ in 0..<8 {
         Thread.sleep(forTimeInterval: 0.02)
-        let newWindows = onScreenWindows().filter {
-            !baselineWindowIDs.contains($0.id)
-        }
-        if newWindows.contains(where: { window in
-            if window.pid == targetPID { return true }
-            let horizontalDistance = max(
-                0,
-                max(window.bounds.minX - anchor.x, anchor.x - window.bounds.maxX)
-            )
-            return horizontalDistance <= 48
-                && window.bounds.minY <= anchor.y + 100
-        }) {
-            return true
+        if let popup = openedStatusPopup(windows: onScreenWindows(),
+            baseline: baselineWindowIDs, itemPID: targetPID, anchor: anchor) {
+            return popup
         }
     }
-    return false
-}
-
-private func anchoredPopupWindows(for session: ActivationSession) -> [OnScreenWindow] {
-    onScreenWindows().filter { window in
-        guard !session.baselineWindowIDs.contains(window.id) else {
-            return false
-        }
-        let horizontalDistance = max(
-            0,
-            max(
-                window.bounds.minX - session.anchor.x,
-                session.anchor.x - window.bounds.maxX
-            )
-        )
-        return horizontalDistance <= 48
-            && window.bounds.minY <= session.anchor.y + 100
-    }
+    return nil
 }
 
 private func rememberActivation(
+    popup: OnScreenWindow?,
+    request: ActivationRequest,
     menuWindow: MenuWindow?,
     candidate: AccessibilityCandidate?,
     action: String?,
@@ -1842,16 +1869,14 @@ private func rememberActivation(
     usesProcessTargetedClick: Bool = false,
     usesVisibleClick: Bool = false
 ) {
-    guard let anchor = menuWindow.map({
-        CGPoint(x: $0.bounds.midX, y: $0.bounds.midY)
-    }) ?? candidate.map({
-        CGPoint(x: $0.frame.midX, y: $0.frame.midY)
-    }) else {
-        return
-    }
+    // A direct command may execute without opening a menu. Never replay it
+    // on Escape or when the palette is next summoned.
+    guard let popup else { return }
     let session = ActivationSession(
-        menuWindowID: menuWindow?.id,
-        anchor: anchor,
+        menuWindow: menuWindow,
+        popup: popup,
+        requestKey: activationCacheKey(for: request),
+        itemId: request.itemId,
         baselineWindowIDs: baselineWindowIDs,
         accessibilityCandidate: candidate,
         accessibilityAction: action,
@@ -1861,66 +1886,123 @@ private func rememberActivation(
     activationSessionLock.lock()
     lastActivationSession = session
     activationSessionLock.unlock()
+    DispatchQueue.main.async { watchPopupEscape(session) }
 }
 
-private func takeLastActivation() -> ActivationSession? {
+// AppKit owns the monitor on the main thread. Only watch while a confirmed
+// popup is visible. Never swallow Escape or post a synthetic keystroke.
+private var popupEscapeMonitor: Any?
+private var monitoredPopupID: UUID?
+private let popupQueue = DispatchQueue(label: "com.qoest.macnu.popup", qos: .userInitiated)
+private let menuActivationLock = NSLock()
+
+private func stopWatchingPopup(_ id: UUID) {
+    guard monitoredPopupID == id else { return }
+    if let monitor = popupEscapeMonitor { NSEvent.removeMonitor(monitor) }
+    popupEscapeMonitor = nil
+    monitoredPopupID = nil
+}
+
+private func takeLastActivation(matching id: UUID? = nil) -> ActivationSession? {
     activationSessionLock.lock()
     defer { activationSessionLock.unlock() }
-    let session = lastActivationSession
+    guard let session = lastActivationSession, id == nil || session.id == id else { return nil }
     lastActivationSession = nil
+    DispatchQueue.main.async { stopWatchingPopup(session.id) }
     return session
 }
 
-private func dismissLastActivatedPopup() {
-    guard let session = takeLastActivation() else {
-        NSApp.activate()
-        return
-    }
+private func sessionIsCurrent(_ id: UUID) -> Bool {
+    activationSessionLock.lock()
+    defer { activationSessionLock.unlock() }
+    return lastActivationSession?.id == id
+}
 
-    // Toggle the exact status item that Macnu opened. Dismissal never sends
-    // a synthetic keyboard event, so macOS cannot beep and Macnu cannot
-    // receive a delayed Escape. This path deliberately performs no popup-open
-    // wait because disappearance, not appearance, is the expected result.
-    if !anchoredPopupWindows(for: session).isEmpty {
-        let displays = activeDisplayBounds()
-        if let menuWindowID = session.menuWindowID,
-           let menuWindow = menuWindows(in: displays).first(where: {
-               $0.id == menuWindowID
-           }) {
-            _ = postMenuWindowClick(menuWindow)
-            Thread.sleep(forTimeInterval: 0.045)
-        } else if let cachedCandidate = session.accessibilityCandidate,
-                  let currentFrame = frame(of: cachedCandidate.element) {
-            let candidate = AccessibilityCandidate(
-                element: cachedCandidate.element,
-                pid: cachedCandidate.pid,
-                appName: cachedCandidate.appName,
-                bundleIdentifier: cachedCandidate.bundleIdentifier,
-                label: accessibilityText(
-                    from: cachedCandidate.element,
-                    fallback: cachedCandidate.label
-                ),
-                identifier: cachedCandidate.identifier,
-                role: cachedCandidate.role,
-                frame: currentFrame,
-                actions: actionNames(of: cachedCandidate.element)
-            )
-            if session.usesVisibleClick {
-                _ = activateHostedStatusItem(candidate, displays: displays,
-                    baseline: session.baselineWindowIDs, observePopup: false)
-            } else if session.usesProcessTargetedClick {
-                _ = postProcessTargetedClick(candidate)
-            } else {
-                let action = session.accessibilityAction
-                    ?? (candidate.actions.contains(kAXShowMenuAction as String)
-                        ? kAXShowMenuAction as String
-                        : kAXPressAction as String)
-                _ = AXUIElementPerformAction(candidate.element, action as CFString)
-            }
-            Thread.sleep(forTimeInterval: 0.045)
+private func checkPopupLifetime(_ session: ActivationSession) {
+    popupQueue.asyncAfter(deadline: .now() + 0.5) {
+        guard sessionIsCurrent(session.id) else { return }
+        if ProcessInfo.processInfo.systemUptime - session.started < 600,
+           trackedPopupIsVisible(session.popup, in: onScreenWindows()) {
+            checkPopupLifetime(session)
+        } else {
+            _ = takeLastActivation(matching: session.id)
         }
     }
+}
 
+private func watchPopupEscape(_ session: ActivationSession) {
+    guard sessionIsCurrent(session.id) else { return }
+    if let old = monitoredPopupID { stopWatchingPopup(old) }
+    monitoredPopupID = session.id
+    let originalFocus = NSWorkspace.shared.frontmostApplication?.processIdentifier
+    popupEscapeMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { event in
+        guard event.keyCode == 53, !event.isARepeat,
+              event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty
+        else { return }
+        let focus = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        guard focus == originalFocus || focus == session.popup.pid
+            || focus == session.accessibilityCandidate?.pid else { return }
+        // Give the receiving app time to dismiss its menu normally.
+        popupQueue.asyncAfter(deadline: .now() + 0.18) {
+            menuActivationLock.lock()
+            defer { menuActivationLock.unlock() }
+            guard let current = takeLastActivation(matching: session.id) else { return }
+            _ = dismissPopup(current)
+        }
+    }
+    checkPopupLifetime(session)
+}
+
+private func dismissPopup(_ session: ActivationSession) -> Bool {
+    guard trackedPopupIsVisible(session.popup, in: onScreenWindows()) else { return false }
+    let displays = activeDisplayBounds()
+    if let original = session.menuWindow {
+        guard let live = menuWindows(in: displays, collapseCopies: false).first(where: {
+            $0.id == original.id && $0.pid == original.pid
+                && activationFramesShareDisplay(requested: original.bounds, target: $0.bounds, displays: displays)
+        }), postMenuWindowClick(live) else { return false }
+    } else {
+        guard let cached = session.accessibilityCandidate,
+              let currentFrame = frame(of: cached.hostedChild ?? cached.element),
+              activationFramesShareDisplay(requested: cached.frame, target: currentFrame, displays: displays)
+        else { return false }
+        let candidate = AccessibilityCandidate(
+            element: cached.element, pid: cached.pid, appName: cached.appName,
+            bundleIdentifier: cached.bundleIdentifier, label: cached.label,
+            identifier: cached.identifier, role: cached.role, frame: currentFrame,
+            actions: cached.actions, hostedChild: cached.hostedChild
+        )
+        if session.usesVisibleClick {
+            guard activateHostedStatusItem(candidate, displays: displays,
+                baseline: session.baselineWindowIDs, dismissing: session.popup) != nil else { return false }
+        } else if session.usesProcessTargetedClick {
+            guard postProcessTargetedClick(candidate) else { return false }
+        } else {
+            // Prefer cancel on the actual open menu. AXShowMenu is not a
+            // toggle and replaying it could open another menu.
+            let menus = accessibilityElements(from: attribute(kAXChildrenAttribute, from: candidate.element))
+                .filter { element in
+                    attribute(kAXRoleAttribute, from: element) as? String == kAXMenuRole as String
+                        && frame(of: element).map { $0.intersects(session.popup.bounds) } == true
+                        && actionNames(of: element).contains(kAXCancelAction as String)
+                }
+            guard trackedPopupIsVisible(session.popup, in: onScreenWindows()) else { return false }
+            if menus.count == 1 {
+                guard AXUIElementPerformAction(menus[0], kAXCancelAction as CFString) == .success else { return false }
+            } else {
+                guard session.accessibilityAction == kAXPressAction as String,
+                      AXUIElementPerformAction(candidate.element, kAXPressAction as CFString) == .success
+                else { return false }
+            }
+        }
+    }
+    Thread.sleep(forTimeInterval: 0.045)
+    return true
+}
+
+private func dismissLastActivatedPopup() {
+    guard let session = takeLastActivation() else { NSApp.activate(); return }
+    _ = dismissPopup(session)
     // Activation is deliberately last. Rust shows and focuses the palette
     // only after this synchronous dismissal sequence has fully completed.
     NSApp.activate()
@@ -2080,6 +2162,7 @@ private func activationCacheKey(for request: ActivationRequest) -> String? {
 
 private func storeActivationTargets(
     _ targets: [String: CachedActivationTarget],
+    excluding ambiguous: Set<String> = [],
     at timestamp: TimeInterval
 ) {
     activationTargetCacheLock.lock()
@@ -2089,6 +2172,7 @@ private func storeActivationTargets(
         activationTargetCache.removeValue(forKey: key)
     }
     activationTargetCache.merge(targets) { _, current in current }
+    for key in ambiguous { activationTargetCache.removeValue(forKey: key) }
     activationTargetCacheLock.unlock()
 }
 
@@ -2137,7 +2221,7 @@ private func liveCachedCandidate(
     var elementPID: pid_t = 0
     guard AXUIElementGetPid(cached.element, &elementPID) == .success,
           elementPID == pid_t(activationPID),
-          let currentFrame = frame(of: cached.element) else {
+          let currentFrame = frame(of: cached.hostedChild ?? cached.element) else {
         return nil
     }
     // A status label can change on every metrics update, and consolidation
@@ -2146,6 +2230,14 @@ private func liveCachedCandidate(
     // presentation text and old coordinates must not invalidate its identity.
     let displays = activeDisplayBounds()
     guard let target = activationTargetDisplay(for: currentFrame, in: displays) else { return nil }
+    if cached.isHosted {
+        // The retained host child may have no per-app extras tree. Activation
+        // rechecks its live host link and hit target before delivering a click.
+        return AccessibilityCandidate(element: cached.element, pid: cached.pid,
+            appName: cached.appName, bundleIdentifier: cached.bundleIdentifier,
+            label: cached.label, identifier: cached.identifier, role: cached.role,
+            frame: currentFrame, actions: cached.actions, hostedChild: cached.hostedChild)
+    }
     let processItems = accessibilityCandidates(
         for: AccessibilityApplicationSnapshot(
             index: 0, pid: cached.pid, appName: cached.appName,
@@ -2298,41 +2390,101 @@ func crossDisplayOwnedWindow(
 /// Frame of the single hosted control that `pid` owns on `targetDisplay`.
 /// The menu-bar host keeps one window per display, so this finds the copy on
 /// the user's monitor even while the app's own geometry sits on another one.
-private func hostedStatusFrame(
-    ownedBy pid: pid_t, on targetDisplay: CGRect, displays: [CGRect]
-) -> CGRect? {
-    var frames: [CGRect] = []
-    for host in NSRunningApplication.runningApplications(
-        withBundleIdentifier: "com.apple.MenuBarAgent"
-    ) {
+// MenuBarAgent may expose controls even when their owners omit them from
+// AXExtrasMenuBar. Read the same host hierarchy for discovery and activation.
+private struct HostedItem {
+    let target: HostedStatusTarget
+    let pid: pid_t
+    let bounds: CGRect
+}
+
+private func hostedItems(in displays: [CGRect], ownedBy owner: pid_t? = nil,
+                         on display: CGRect? = nil) -> [HostedItem] {
+    var items: [HostedItem] = []
+    for host in NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.MenuBarAgent") {
         let application = AXUIElementCreateApplication(host.processIdentifier)
-        for window in accessibilityElements(
-            from: attribute(kAXChildrenAttribute, from: application)
-        ) where attribute(kAXRoleAttribute, from: window) as? String
-            == kAXWindowRole as String {
-            guard let windowFrame = frame(of: window), windowFrame.height > 0,
-                  windowFrame.height <= 72,
-                  activationTargetDisplay(for: windowFrame, in: displays)
-                      == targetDisplay
-            else { continue }
-            for wrapper in accessibilityElements(
-                from: attribute(kAXChildrenAttribute, from: window)
-            ) {
-                for child in accessibilityElements(
-                    from: attribute(kAXChildrenAttribute, from: wrapper)
-                ) {
-                    var childPID: pid_t = 0
-                    guard AXUIElementGetPid(child, &childPID) == .success,
-                          childPID == pid, let bounds = frame(of: child),
-                          activationTargetDisplay(for: bounds, in: displays)
-                              == targetDisplay
+        for window in accessibilityElements(from: attribute(kAXChildrenAttribute, from: application)) {
+            guard attribute(kAXRoleAttribute, from: window) as? String == kAXWindowRole as String,
+                  let bar = frame(of: window), bar.height <= 72,
+                  let screen = activationTargetDisplay(for: bar, in: displays),
+                  display == nil || screen == display else { continue }
+            for wrapper in accessibilityElements(from: attribute(kAXChildrenAttribute, from: window)) {
+                var wrapperPID: pid_t = 0
+                guard AXUIElementGetPid(wrapper, &wrapperPID) == .success,
+                      wrapperPID == host.processIdentifier else { continue }
+                for child in accessibilityElements(from: attribute(kAXChildrenAttribute, from: wrapper)) {
+                    var pid: pid_t = 0
+                    guard AXUIElementGetPid(child, &pid) == .success, pid > 0,
+                          pid != host.processIdentifier, owner == nil || owner == pid,
+                          let bounds = frame(of: child), bounds.height <= 72,
+                          bounds.width < screen.width, abs(bounds.minY - screen.minY) <= 36,
+                          activationTargetDisplay(for: bounds, in: displays) == screen
                     else { continue }
-                    frames.append(bounds)
+                    let target = HostedStatusTarget(wrapper: wrapper, child: child,
+                        window: window, hostPID: host.processIdentifier)
+                    items.append(HostedItem(target: target, pid: pid, bounds: bounds))
                 }
             }
         }
     }
-    return frames.count == 1 ? frames[0] : nil
+    return items
+}
+
+private func hostedStatusFrame(
+    ownedBy pid: pid_t, on targetDisplay: CGRect, displays: [CGRect]
+) -> CGRect? {
+    let items = hostedItems(in: displays, ownedBy: pid, on: targetDisplay)
+    return items.count == 1 ? items[0].bounds : nil
+}
+
+func mergingHostedCandidates(_ legacy: [AccessibilityCandidate],
+                             hosted: [AccessibilityCandidate]) -> [AccessibilityCandidate] {
+    var result = legacy
+    var consumed = Set<Int>()
+    for item in hosted {
+        // Match one-to-one. Different controls can share identical collapsed frames.
+        let matches = legacy.indices.filter {
+            !consumed.contains($0) && legacy[$0].pid == item.pid
+                && statusFramesMatch(legacy[$0].frame, item.frame)
+        }
+        let sameRegion = hosted.filter {
+            $0.pid == item.pid && statusFramesMatch($0.frame, item.frame)
+        }
+        let unambiguous = matches.count == 1 && sameRegion.count == 1
+        if let index = matches.first(where: { CFEqual(legacy[$0].element, item.element) })
+            ?? (unambiguous ? matches.first : nil) {
+            consumed.insert(index)
+            result[index].hostedChild = item.element
+        } else if !result.contains(where: {
+            $0.pid == item.pid && CFEqual($0.element, item.element)
+                && statusFramesMatch($0.frame, item.frame)
+        }) {
+            var hostedItem = item
+            hostedItem.hostedChild = item.element
+            result.append(hostedItem)
+        }
+    }
+    // A single legacy proxy can represent a stack of distinct hosted
+    // controls. Keep the actual controls instead of an arbitrary proxy.
+    return result.filter { proxy in
+        proxy.isHosted || hosted.filter {
+            $0.pid == proxy.pid && statusFramesMatch($0.frame, proxy.frame)
+        }.count < 2
+    }
+}
+
+private func hostedCandidates(in displays: [CGRect]) -> [AccessibilityCandidate] {
+    hostedItems(in: displays).compactMap { item in
+        guard let app = NSRunningApplication(processIdentifier: item.pid) else { return nil }
+        let element = item.target.child
+        let name = app.localizedName ?? app.bundleIdentifier ?? "Menu bar app"
+        return AccessibilityCandidate(element: element, pid: item.pid, appName: name,
+            bundleIdentifier: app.bundleIdentifier,
+            label: accessibilityText(from: element, fallback: name),
+            identifier: attribute(kAXIdentifierAttribute, from: element) as? String,
+            role: attribute(kAXRoleAttribute, from: element) as? String,
+            frame: item.bounds, actions: actionNames(of: element), hostedChild: element)
+    }
 }
 
 private func postVisibleStatusClick(at point: CGPoint) -> Bool {
@@ -2529,7 +2681,7 @@ private func armOverflowCollapse(_ context: OverflowCollapseContext) {
 
 private func activateHostedStatusItem(
     _ candidate: AccessibilityCandidate, displays: [CGRect], baseline: Set<CGWindowID>,
-    observePopup: Bool = true
+    dismissing popup: OnScreenWindow? = nil
 ) -> AccessibilityActivationResult? {
     var trace: [String] = []
     // Let a collapse that is already clicking finish, then take over its duty.
@@ -2560,31 +2712,12 @@ private func activateHostedStatusItem(
     // legacy AXMenuBarItem proxy can acknowledge AXPress without a real click.
     // Resolve the host link first, then hit-test the exposed control before
     // posting one ordinary event pair. No application names affect this route.
-    var matches: [HostedStatusTarget] = []
-    for host in NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.MenuBarAgent") {
-        let application = AXUIElementCreateApplication(host.processIdentifier)
-        for window in accessibilityElements(from: attribute(kAXChildrenAttribute, from: application))
-            where attribute(kAXRoleAttribute, from: window) as? String == kAXWindowRole as String {
-            guard let windowFrame = frame(of: window), windowFrame.height > 0,
-                  windowFrame.height <= 72,
-                  activationFramesShareDisplay(requested: candidate.frame, target: windowFrame, displays: displays)
-            else { continue }
-            for wrapper in accessibilityElements(from: attribute(kAXChildrenAttribute, from: window)) {
-                var wrapperPID: pid_t = 0
-                guard AXUIElementGetPid(wrapper, &wrapperPID) == .success,
-                      wrapperPID == host.processIdentifier, let bounds = frame(of: wrapper), bounds.height > 0, bounds.height <= 72,
-                      activationFramesShareDisplay(requested: candidate.frame, target: bounds, displays: displays) else { continue }
-                for child in accessibilityElements(from: attribute(kAXChildrenAttribute, from: wrapper)) {
-                    var pid: pid_t = 0
-                    guard AXUIElementGetPid(child, &pid) == .success, pid == candidate.pid,
-                          let bounds = frame(of: child),
-                          statusFramesMatch(bounds, candidate.frame) else { continue }
-                    matches.append(HostedStatusTarget(wrapper: wrapper, child: child,
-                        window: window, hostPID: host.processIdentifier))
-                }
-            }
-        }
-    }
+    guard let display = activationTargetDisplay(for: candidate.frame, in: displays) else { return nil }
+    let items = hostedItems(in: displays, ownedBy: candidate.pid, on: display)
+    let exact = items.filter { CFEqual($0.target.child, candidate.hostedChild ?? candidate.element) }
+    let matches = (exact.isEmpty && !candidate.isHosted ? items.filter {
+        statusFramesMatch($0.bounds, candidate.frame)
+    } : exact).map(\.target)
     trace.append("matches=\(matches.count)")
     guard let target = uniqueHostedStatusTarget(matches) else { return nil }
     trace.append("unique target verified")
@@ -2629,6 +2762,7 @@ private func activateHostedStatusItem(
         return CGPoint(x: bounds.midX, y: bounds.midY)
     }
     if targetPoint() == nil {
+        guard popup == nil else { return nil }
         let controls = accessibilityElements(from: attribute(kAXChildrenAttribute, from: window)).filter {
             attribute(kAXRoleAttribute, from: $0) as? String == kAXButtonRole as String
         }
@@ -2637,7 +2771,8 @@ private func activateHostedStatusItem(
         // Bar Items" control, so their frames overlap it instead of ending to
         // its left. Reveal only an item that starts on the hidden side.
         guard controls.count == 1, let bounds = frame(of: controls[0]),
-              statusItemIsBehindOverflowControl(item: candidate.frame, control: bounds),
+              let itemBounds = frame(of: child),
+              statusItemIsBehindOverflowControl(item: itemBounds, control: bounds),
               activationFramesShareDisplay(requested: candidate.frame, target: bounds, displays: displays),
               let actual = hit(at: CGPoint(x: bounds.midX, y: bounds.midY)) else {
             trace.append("overflow control rejected")
@@ -2659,19 +2794,22 @@ private func activateHostedStatusItem(
         // The bar animates open. Wait until the item reports the same
         // clickable point twice so the click cannot land mid-animation.
         var previous: CGPoint?
+        var settled = false
         for _ in 0..<50 {
             Thread.sleep(forTimeInterval: 0.02)
             let current = targetPoint()
-            if let current, current == previous { break }
+            if let current, current == previous { settled = true; break }
             previous = current
         }
+        guard settled else { return nil }
     }
     guard let point = targetPoint() else { trace.append("target not exposed"); return nil }
+    if let popup, !trackedPopupIsVisible(popup, in: onScreenWindows()) { return nil }
     collapseContext?.anchor = point
     trace.append("clicking \(point)")
     guard click(at: point) else { return nil }
     return AccessibilityActivationResult(action: nil, usedProcessTargetedClick: false,
-        observedPopup: observePopup && waitForOpenedPopup(since: baseline, targetPID: candidate.pid, anchor: point),
+        observedPopup: popup == nil ? waitForOpenedPopup(since: baseline, targetPID: candidate.pid, anchor: point) : nil,
         usedVisibleClick: true)
 }
 
@@ -2694,6 +2832,7 @@ private func performAccessibilityAction(
     if sharesDisplay, let activation = activateHostedStatusItem(candidate, displays: displays, baseline: baselineWindowIDs) {
         return activation
     }
+    if candidate.isHosted { return nil }
     AXUIElementSetMessagingTimeout(
         candidate.element,
         activationAXMessagingTimeout
@@ -2905,6 +3044,7 @@ private func confidentMenuWindow(
     ) else {
         return nil
     }
+    guard !candidate.isHosted else { return nil }
     let windows = menuWindows(in: displays, collapseCopies: false).filter {
         containingDisplay(for: $0.bounds, in: displays) == targetDisplay
     }
@@ -3015,9 +3155,7 @@ private func captureMenuIcons() async -> CaptureResponse {
     let allWindows = menuWindows(in: displays, collapseCopies: false).filter { window in
         return containingDisplay(for: window.bounds, in: displays) == targetDisplay
     }
-    let windows = menuWindows(in: displays).filter { window in
-        return containingDisplay(for: window.bounds, in: displays) == targetDisplay
-    }
+    let windows = preferredMenuWindows(allWindows)
     let accessibilityDenied = !AXIsProcessTrusted()
     let screenCaptureDenied = !CGPreflightScreenCaptureAccess()
 
@@ -3060,7 +3198,7 @@ private func captureMenuIcons() async -> CaptureResponse {
             // Keep identified apps visible while macOS switches AX geometry
             // to the newly focused monitor. These rows use application artwork;
             // activation still requires a live, target-local identity check.
-            return activationMatches[index] != nil
+            return candidate.isHosted || activationMatches[index] != nil
                 || hasSemanticAction || !isTargetLocal
         }
         if diagnosticsEnabled {
@@ -3161,11 +3299,12 @@ private func captureMenuIcons() async -> CaptureResponse {
             reusableImages[$0.id] == nil
         }
         let shareableById: [CGWindowID: SCWindow]
-        if needsImageCapture && !screenCaptureDenied {
-            let content = try await SCShareableContent.excludingDesktopWindows(
-                false,
-                onScreenWindowsOnly: false
-            )
+        // Artwork is optional. A failed ScreenCaptureKit query during a
+        // desktop transition must not discard an otherwise usable AX catalog.
+        if needsImageCapture && !screenCaptureDenied,
+           let content = try? await SCShareableContent.excludingDesktopWindows(
+               false, onScreenWindowsOnly: false
+           ) {
             shareableById = Dictionary(
                 uniqueKeysWithValues: content.windows.map { ($0.windowID, $0) }
             )
@@ -3214,10 +3353,11 @@ private func captureMenuIcons() async -> CaptureResponse {
 
         let fallbackImage = neutralIconDataURL(appearance: appearance)
         var activationTargets: [String: CachedActivationTarget] = [:]
+        var ambiguousKeys = Set<String>()
         let icons = catalogIndices.map { index in
             let candidate = catalog[index]
             let menuWindow = confidentMatches[index]
-            let activationWindow = activationMatches[index]
+            let activationWindow = candidate.isHosted ? nil : activationMatches[index]
             let displayFrame = menuWindow?.bounds ?? projectedFrame(
                 for: candidate,
                 onto: targetDisplay,
@@ -3246,6 +3386,9 @@ private func captureMenuIcons() async -> CaptureResponse {
                 activationFrame: candidate.frame,
                 action: activationAction
             )
+            // Stacked controls can share every serialized field. Never
+            // let the last row silently become the target for both.
+            if activationTargets[activationKey] != nil { ambiguousKeys.insert(activationKey) }
             activationTargets[activationKey] = CachedActivationTarget(
                 candidate: candidate,
                 menuWindow: activationWindow,
@@ -3271,7 +3414,7 @@ private func captureMenuIcons() async -> CaptureResponse {
                 activationAction: activationAction
             )
         }
-        storeActivationTargets(activationTargets, at: captureTimestamp)
+        storeActivationTargets(activationTargets, excluding: ambiguousKeys, at: captureTimestamp)
 
         return CaptureResponse(
             icons: icons,
@@ -3279,20 +3422,11 @@ private func captureMenuIcons() async -> CaptureResponse {
             displayKey: targetDisplayKey,
             screenCaptureDenied: screenCaptureDenied,
             accessibilityDenied: accessibilityDenied,
-            geometryPending: catalog.isEmpty || catalog.indices.contains {
+            geometryPending: catalogIndices.isEmpty || catalog.indices.contains {
                 containingDisplay(for: catalog[$0].frame, in: displays) != targetDisplay
                     && confidentMatches[$0] == nil
             },
             error: nil
-        )
-    } catch {
-        return CaptureResponse(
-            icons: [],
-            displayId: targetDisplayId,
-            displayKey: targetDisplayKey,
-            screenCaptureDenied: screenCaptureDenied,
-            accessibilityDenied: accessibilityDenied,
-            error: error.localizedDescription
         )
     }
 }
@@ -3725,6 +3859,21 @@ public func macnuActivateMenuIconJSON(
         return 1
     }
 
+    // Serialize direct shortcuts with delayed Escape fallback. Pressing
+    // the same shortcut again acts as a toggle instead of reopening it.
+    menuActivationLock.lock()
+    defer { menuActivationLock.unlock() }
+    if let previous = takeLastActivation(), dismissPopup(previous) {
+        if let key = previous.requestKey, key == activationCacheKey(for: request) { return 0 }
+        // The overflow animation moves the item, changing its geometry key.
+        if let itemId = previous.itemId, itemId == request.itemId,
+           let candidate = previous.accessibilityCandidate, candidate.pid == request.activationPid,
+           activationFramesShareDisplay(requested: requestedFrame,
+               target: previous.menuWindow?.bounds ?? candidate.frame, displays: displays) {
+            return 0
+        }
+    }
+
     // The catalog refresh already performed the expensive all-item AX scan,
     // notch-safe matching, and ambiguity checks. Reuse that exact result on
     // Enter. Validate only the selected AX element and its previously matched
@@ -3735,13 +3884,13 @@ public func macnuActivateMenuIconJSON(
     // moment to settle on the requested display before validating anything.
     var waitedForGeometry = false
     if let cachedTarget,
-       let liveFrame = frame(of: cachedTarget.candidate.element),
+       let liveFrame = frame(of: cachedTarget.candidate.hostedChild ?? cachedTarget.candidate.element),
        !activationFramesShareDisplay(
            requested: requestedFrame, target: liveFrame, displays: displays
        ) {
         waitedForGeometry = true
         _ = settledStatusFrame(requested: requestedFrame, displays: displays, read: {
-            frame(of: cachedTarget.candidate.element)
+            frame(of: cachedTarget.candidate.hostedChild ?? cachedTarget.candidate.element)
         })
     }
     let cachedCandidate = cachedTarget.flatMap {
@@ -3768,6 +3917,7 @@ public func macnuActivateMenuIconJSON(
                 )
             )
             rememberActivation(
+                popup: observedPopup, request: request,
                 menuWindow: menuWindow,
                 candidate: activationCandidate,
                 action: request.activationAction,
@@ -3776,7 +3926,7 @@ public func macnuActivateMenuIconJSON(
             logResult(String(format:
                 "[Macnu activation] cached WindowServer match in %.1f ms",
                 (ProcessInfo.processInfo.systemUptime - activationStartedAt) * 1_000
-            ), observedPopup: observedPopup)
+            ), observedPopup: observedPopup != nil)
             return 0
         }
 
@@ -3788,6 +3938,7 @@ public func macnuActivateMenuIconJSON(
             displays: displays
         ) {
             rememberActivation(
+                popup: activation.observedPopup, request: request,
                 menuWindow: nil,
                 candidate: activationCandidate,
                 action: activation.action,
@@ -3799,7 +3950,7 @@ public func macnuActivateMenuIconJSON(
                 "[Macnu activation] cached %@ in %.1f ms",
                 activation.routeDescription,
                 (ProcessInfo.processInfo.systemUptime - activationStartedAt) * 1_000
-            ), observedPopup: activation.observedPopup)
+            ), observedPopup: activation.observedPopup != nil)
             return 0
         }
         cacheState = "validated-no-activation-route"
@@ -3820,7 +3971,7 @@ public func macnuActivateMenuIconJSON(
     if !waitedForGeometry, !activationFramesShareDisplay(
         requested: requestedFrame, target: activationCandidate.frame, displays: displays
     ) {
-        let element = activationCandidate.element
+        let element = activationCandidate.hostedChild ?? activationCandidate.element
         if settledStatusFrame(requested: requestedFrame, displays: displays, read: {
             frame(of: element)
         }) != nil {
@@ -3861,6 +4012,7 @@ public func macnuActivateMenuIconJSON(
             )
         )
         rememberActivation(
+            popup: observedPopup, request: request,
             menuWindow: menuWindow,
             candidate: activationCandidate,
             action: request.activationAction,
@@ -3878,7 +4030,7 @@ public func macnuActivateMenuIconJSON(
         logResult(String(format:
             "[Macnu activation] refreshed WindowServer match in %.1f ms",
             (ProcessInfo.processInfo.systemUptime - activationStartedAt) * 1_000
-        ), observedPopup: observedPopup)
+        ), observedPopup: observedPopup != nil)
         return 0
     }
 
@@ -3906,6 +4058,7 @@ public func macnuActivateMenuIconJSON(
                 local, displays: displays, baseline: baselineWindowIDs
             ) {
                 rememberActivation(
+                    popup: activation.observedPopup, request: request,
                     menuWindow: nil,
                     candidate: local,
                     action: activation.action,
@@ -3916,7 +4069,7 @@ public func macnuActivateMenuIconJSON(
                 logResult(String(format:
                     "[Macnu activation] cross-display hosted click in %.1f ms",
                     (ProcessInfo.processInfo.systemUptime - activationStartedAt) * 1_000
-                ), observedPopup: activation.observedPopup)
+                ), observedPopup: activation.observedPopup != nil)
                 return 0
             }
         }
@@ -3933,6 +4086,7 @@ public func macnuActivateMenuIconJSON(
                 anchor: CGPoint(x: ownedWindow.bounds.midX, y: ownedWindow.bounds.midY)
             )
             rememberActivation(
+                popup: observedPopup, request: request,
                 menuWindow: ownedWindow,
                 candidate: activationCandidate,
                 action: request.activationAction,
@@ -3941,7 +4095,7 @@ public func macnuActivateMenuIconJSON(
             logResult(String(format:
                 "[Macnu activation] cross-display WindowServer click in %.1f ms",
                 (ProcessInfo.processInfo.systemUptime - activationStartedAt) * 1_000
-            ), observedPopup: observedPopup)
+            ), observedPopup: observedPopup != nil)
             return 0
         }
     }
@@ -3955,6 +4109,7 @@ public func macnuActivateMenuIconJSON(
         allowCrossDisplaySemanticAction: true
     ) {
         rememberActivation(
+            popup: activation.observedPopup, request: request,
             menuWindow: nil,
             candidate: activationCandidate,
             action: activation.action,
@@ -3976,7 +4131,7 @@ public func macnuActivateMenuIconJSON(
             "[Macnu activation] refreshed %@ in %.1f ms",
             activation.routeDescription,
             (ProcessInfo.processInfo.systemUptime - activationStartedAt) * 1_000
-        ), observedPopup: activation.observedPopup)
+        ), observedPopup: activation.observedPopup != nil)
         return 0
     }
 

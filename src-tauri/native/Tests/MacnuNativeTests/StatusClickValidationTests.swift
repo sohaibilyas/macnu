@@ -92,6 +92,36 @@ final class StatusClickValidationTests: XCTestCase {
         XCTAssertFalse(open([]))
     }
 
+    func testDismissalTracksOnlyTheOpenedWindow() {
+        let bounds = CGRect(x: 800, y: 33, width: 240, height: 300)
+        let popup = OnScreenWindow(id: 21, pid: 42, bounds: bounds, layer: 101)
+        XCTAssertTrue(trackedPopupIsVisible(popup, in: [popup]))
+        XCTAssertFalse(trackedPopupIsVisible(popup, in: []), "Native Escape already closed it")
+        XCTAssertFalse(trackedPopupIsVisible(popup, in: [
+            OnScreenWindow(id: 22, pid: 42, bounds: bounds, layer: 101),
+            OnScreenWindow(id: 21, pid: 77, bounds: bounds, layer: 101),
+            OnScreenWindow(id: 21, pid: 42, bounds: bounds.offsetBy(dx: 1512, dy: 0), layer: 101)
+        ]))
+    }
+
+    func testPopupDiscoveryUsesRevealedAnchorAndRejectsAmbiguity() {
+        let bounds = CGRect(x: 400, y: 33, width: 240, height: 300)
+        let popup = OnScreenWindow(id: 21, pid: 42, bounds: bounds, layer: 101)
+        let other = OnScreenWindow(id: 22, pid: 42, bounds: bounds, layer: 101)
+        let host = OnScreenWindow(id: 23, pid: 70, bounds: bounds, layer: 101)
+        let above = OnScreenWindow(id: 24, pid: 42, bounds: bounds.offsetBy(dx: 0, dy: -900))
+        func detected(_ windows: [OnScreenWindow], x: CGFloat = 529) -> CGWindowID? {
+            openedStatusPopup(windows: windows, baseline: [20], itemPID: 42,
+                              anchor: CGPoint(x: x, y: 16))?.id
+        }
+        XCTAssertNil(detected([popup], x: 869))
+        XCTAssertEqual(detected([popup, host]), popup.id)
+        XCTAssertEqual(detected([host]), host.id)
+        XCTAssertNil(detected([popup, other]))
+        XCTAssertNil(detected([above]))
+        XCTAssertNil(detected([OnScreenWindow(id: 20, pid: 42, bounds: bounds)]))
+    }
+
     func testCollapseWaitsWhileTheMenuBarIsInUse() {
         XCTAssertFalse(overflowCollapseShouldWait(OverflowCollapseConditions()))
         XCTAssertTrue(overflowCollapseShouldWait(OverflowCollapseConditions(menuOpen: true)))

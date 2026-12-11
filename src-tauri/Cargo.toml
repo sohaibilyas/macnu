@@ -1,6 +1,6 @@
 [package]
 name = "macnu"
-version = "0.5.9"
+version = "0.5.10"
 description = "A fast, searchable launcher for crowded macOS menu bars"
 authors = ["Sohaib Ilyas"]
 edition = "2021"
@@ -49,3 +49,8 @@ tauri-plugin-opener = "2.5.4"
 tar = { version = "0.4", optional = true }
 tempfile = { version = "3", optional = true }
 tauri-plugin-updater = { path = "../vendor/tauri-plugin-updater", optional = true }
+
+# macOS 27 rejects stripped proc-macro dylibs with a misaligned LINKEDIT
+# string pool. Keep the linker output intact for release builds.
+[profile.release]
+strip = "none"

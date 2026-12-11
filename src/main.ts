@@ -3742,6 +3742,11 @@ function applyResponse(
   ) {
     return;
   }
+  // A transient empty AX tree during a Space change should not blank a
+  // usable list while the bounded geometry retries run.
+  if (next?.geometryPending && !next.icons.length && !next.accessibilityDenied &&
+      !next.error && response?.displayId === next.displayId && response.icons.length &&
+      shouldRetryPendingGeometry(true, pendingGeometryAttempts)) return;
   if (responsesEqual(response, next)) {
     if (
       next?.displayKey &&
@@ -3818,7 +3823,7 @@ async function refreshIcons(
   try {
     next = await invoke<MenuResponse>("list_menu_icons", { force });
     applyResponse(next, force);
-    schedulePendingGeometryRefresh(next);
+    if (next.displayId === activeDisplayId) schedulePendingGeometryRefresh(next);
   } catch (error) {
     next = {
       icons: [],
@@ -3865,7 +3870,7 @@ async function openPalette(generation: number): Promise<void> {
     }
     if (!snapshot.response || snapshot.stale) {
       // Updating an existing catalog must not re-prompt optional permissions.
-      void refreshIcons(!snapshot.response);
+      void refreshIcons(!snapshot.response, snapshot.stale);
     } else {
       schedulePendingGeometryRefresh(snapshot.response);
     }
@@ -4813,9 +4818,19 @@ async function recheckPaletteDisplay(generation: number): Promise<void> {
   try {
     const snapshot = await invoke<ActiveDisplayCache>("active_display_menu_icons");
     if (generation !== blurDismissGeneration || actionScope) return;
-    if (snapshot.displayId !== activeDisplayId) return;
-    if (snapshot.response) applyResponse(snapshot.response);
-    if (!snapshot.response || snapshot.stale) await refreshIcons(false);
+    const switched = snapshot.displayId !== activeDisplayId;
+    if (switched) {
+      activeDisplayId = snapshot.displayId;
+      pendingGeometryAttempts = 0;
+      applyResponse(snapshot.response);
+    } else if (snapshot.response) {
+      applyResponse(snapshot.response);
+    }
+    if ((!refreshing || switched) && (!snapshot.response || snapshot.stale)) {
+      await refreshIcons(false, snapshot.stale);
+    } else if (switched && snapshot.response) {
+      schedulePendingGeometryRefresh(snapshot.response);
+    }
   } catch {
     return;
   }
