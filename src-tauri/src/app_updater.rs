@@ -22,6 +22,9 @@ pub(crate) struct UpdateCheck {
 pub(crate) struct UpdateStatus {
     supported: bool,
     automatic_checks: bool,
+    automatic_install: bool,
+    installing: bool,
+    error: Option<String>,
     checking: bool,
     checked_at: Option<u64>,
     result: Option<UpdateCheck>,
@@ -47,6 +50,9 @@ pub(crate) fn get_update_status(
         Ok(UpdateStatus {
             supported: false,
             automatic_checks: false,
+            automatic_install: false,
+            installing: false,
+            error: None,
             checking: false,
             checked_at: None,
             result: None,
@@ -119,6 +125,10 @@ mod official {
 
     struct UpdateRuntime {
         schedule: crate::update_schedule::UpdateSchedule,
+        automatic_install: bool,
+        installing: bool,
+        error: Option<String>,
+        retry_install_at: u64,
         result: Option<UpdateCheck>,
         checked_at: Option<u64>,
         checking: bool,
@@ -131,6 +141,10 @@ mod official {
                 busy: AtomicBool::new(false),
                 runtime: Mutex::new(UpdateRuntime {
                     schedule: crate::update_schedule::UpdateSchedule::new(now(), false),
+                    automatic_install: false,
+                    installing: false,
+                    error: None,
+                    retry_install_at: 0,
                     result: None,
                     checked_at: None,
                     checking: false,
@@ -156,6 +170,9 @@ mod official {
             Ok(super::UpdateStatus {
                 supported: true,
                 automatic_checks: runtime.schedule.enabled,
+                automatic_install: runtime.automatic_install,
+                installing: runtime.installing,
+                error: runtime.error.clone(),
                 checking: runtime.checking,
                 checked_at: runtime.checked_at,
                 result: runtime.result.clone(),
@@ -173,6 +190,7 @@ mod official {
                     return;
                 }
                 runtime.schedule.finished(now(), result.is_ok());
+                runtime.error = result.as_ref().err().cloned();
                 if let Ok(check) = result {
                     runtime.result = Some(check.clone());
                     runtime.checked_at = Some(now());
@@ -188,7 +206,11 @@ mod official {
         }
     }
 
-    pub(crate) fn configure_automatic_checks(app: &AppHandle, enabled: bool) -> Result<(), String> {
+    pub(crate) fn configure_automatic_checks(
+        app: &AppHandle,
+        enabled: bool,
+        install: bool,
+    ) -> Result<(), String> {
         {
             let operations = app.state::<UpdateOperationState>();
             let mut runtime = operations
@@ -196,6 +218,11 @@ mod official {
                 .lock()
                 .map_err(|_| "The update status is unavailable.")?;
             runtime.schedule.set_enabled(enabled, now());
+            if runtime.automatic_install != (enabled && install) {
+                runtime.automatic_install = enabled && install;
+                runtime.schedule.generation = runtime.schedule.generation.wrapping_add(1);
+                runtime.retry_install_at = 0;
+            }
             runtime.revision += 1;
         }
         emit_status(app);
@@ -203,13 +230,13 @@ mod official {
     }
 
     pub(crate) fn start_background_checks(app: AppHandle) -> Result<(), std::io::Error> {
-        let enabled = app
+        let (enabled, install) = app
             .state::<crate::PreferencesState>()
             .preferences
             .lock()
-            .map(|preferences| preferences.automatic_update_checks)
-            .unwrap_or(false);
-        configure_automatic_checks(&app, enabled).map_err(std::io::Error::other)?;
+            .map(|p| (p.automatic_update_checks, p.automatic_update_install))
+            .unwrap_or_default();
+        configure_automatic_checks(&app, enabled, install).map_err(std::io::Error::other)?;
         std::thread::Builder::new()
             .name("macnu-update-checks".to_string())
             .spawn(move || {
@@ -217,7 +244,10 @@ mod official {
                     // Wall-clock deadlines catch overdue checks after sleep within
                     // this polling interval. No work is added to menu interaction.
                     std::thread::sleep(Duration::from_secs(30));
-                    tauri::async_runtime::block_on(background_check(&app));
+                    tauri::async_runtime::block_on(async {
+                        background_check(&app).await;
+                        background_install(&app).await;
+                    });
                 }
             })?;
         Ok(())
@@ -245,6 +275,79 @@ mod official {
         let result = query_update(app).await;
         operations.finish_check(&result, Some(generation));
         drop(operation);
+        emit_status(app);
+    }
+
+    impl UpdateRuntime {
+        fn pending_install(&self, timestamp: u64) -> Option<(u64, String)> {
+            if !self.schedule.enabled
+                || !self.automatic_install
+                || self.checking
+                || self.installing
+                || timestamp < self.retry_install_at
+            {
+                return None;
+            }
+            let result = self.result.as_ref()?;
+            if !result.available {
+                return None;
+            }
+            Some((self.schedule.generation, result.version.clone()?))
+        }
+    }
+
+    fn idle_for_install(app: &AppHandle) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            (unsafe { crate::macnu_idle_for_update() })
+                && ["settings", "main"].iter().all(|label| {
+                    app.get_webview_window(label)
+                        .is_some_and(|window| matches!(window.is_visible(), Ok(false)))
+                })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = app;
+            false
+        }
+    }
+
+    async fn background_install(app: &AppHandle) {
+        let operations = app.state::<UpdateOperationState>();
+        let Some((generation, version)) = operations
+            .runtime
+            .lock()
+            .ok()
+            .and_then(|runtime| runtime.pending_install(now()))
+        else {
+            return;
+        };
+        if !idle_for_install(app) {
+            return;
+        }
+        let Ok(_guard) = operations.acquire() else {
+            return;
+        };
+        {
+            let Ok(mut runtime) = operations.runtime.lock() else {
+                return;
+            };
+            if runtime.pending_install(now()) != Some((generation, version.clone())) {
+                return;
+            }
+            runtime.installing = true;
+            runtime.revision += 1;
+        }
+        emit_status(app);
+        let result = install_verified_update(app, version, None, Some(generation)).await;
+        if let Ok(mut runtime) = operations.runtime.lock() {
+            runtime.installing = false;
+            runtime.revision += 1;
+            if runtime.schedule.generation == generation {
+                runtime.retry_install_at = now() + if result.is_err() { 900 } else { 120 };
+                runtime.error = result.err();
+            }
+        }
         emit_status(app);
     }
 
@@ -417,7 +520,7 @@ mod official {
 
     fn download_bounded_update(
         update: &Update,
-        on_event: &Channel<UpdateInstallEvent>,
+        on_event: &impl Fn(UpdateInstallEvent),
     ) -> Result<Vec<u8>, String> {
         let mut headers = update.headers.clone();
         if !headers.contains_key(reqwest::header::ACCEPT) {
@@ -458,17 +561,17 @@ mod official {
             content_length,
             UPDATE_ARCHIVE_LIMIT,
             |content_length| {
-                let _ = on_event.send(UpdateInstallEvent::Started { content_length });
+                on_event(UpdateInstallEvent::Started { content_length });
             },
             |chunk_length, downloaded| {
-                let _ = on_event.send(UpdateInstallEvent::Progress {
+                on_event(UpdateInstallEvent::Progress {
                     chunk_length,
                     downloaded,
                 });
             },
         )?;
 
-        let _ = on_event.send(UpdateInstallEvent::Verifying);
+        on_event(UpdateInstallEvent::Verifying);
         verify_update_signature(&bytes, &update.signature)?;
         Ok(bytes)
     }
@@ -544,9 +647,22 @@ mod official {
         operations: State<'_, UpdateOperationState>,
     ) -> Result<(), String> {
         require_settings_window(&window)?;
-        ensure_install_location()?;
         let _operation = operations.acquire()?;
+        install_verified_update(&app, expected_version, Some(on_event), None).await
+    }
 
+    async fn install_verified_update(
+        app: &AppHandle,
+        expected_version: String,
+        channel: Option<Channel<UpdateInstallEvent>>,
+        automatic_generation: Option<u64>,
+    ) -> Result<(), String> {
+        ensure_install_location()?;
+        let on_event = move |event| {
+            if let Some(channel) = &channel {
+                let _ = channel.send(event);
+            }
+        };
         let expected = Version::parse(&expected_version)
             .map_err(|_| "The selected update version is invalid.".to_string())?;
         let current = app.package_info().version.clone();
@@ -566,12 +682,26 @@ mod official {
         .map_err(|_| "The update download stopped unexpectedly.".to_string())??;
 
         verify_update_archive(&bytes, &announced, Some(&current))?;
-        let _ = on_event.send(UpdateInstallEvent::Installing);
+        if let Some(generation) = automatic_generation {
+            // The user may have resumed work or opted out during the download.
+            if !idle_for_install(app) {
+                return Ok(());
+            }
+            let operations = app.state::<UpdateOperationState>();
+            let runtime = operations
+                .runtime
+                .lock()
+                .map_err(|_| "Update settings unavailable.")?;
+            if !runtime.automatic_install || runtime.schedule.generation != generation {
+                return Ok(());
+            }
+        }
+        on_event(UpdateInstallEvent::Installing);
         update.install(&bytes).map_err(|_| {
             "macOS could not install the update. The existing app was kept.".to_string()
         })?;
 
-        let _ = on_event.send(UpdateInstallEvent::Restarting);
+        on_event(UpdateInstallEvent::Restarting);
         app.restart()
     }
 
@@ -589,6 +719,21 @@ mod official {
                 version: Some("0.5.3".into()),
                 notes: None,
             }
+        }
+
+        #[test]
+        fn automatic_install_requires_consent_a_known_update_and_no_backoff() {
+            let operations = super::UpdateOperationState::default();
+            operations.finish_check(&Ok(available_check()), None);
+            let mut runtime = operations.runtime.lock().unwrap();
+            runtime.schedule.set_enabled(true, 1);
+            assert!(runtime.pending_install(2).is_none());
+            runtime.automatic_install = true;
+            assert!(runtime.pending_install(2).is_some());
+            runtime.retry_install_at = 10;
+            assert!(runtime.pending_install(9).is_none());
+            runtime.schedule.set_enabled(false, 10);
+            assert!(runtime.pending_install(11).is_none());
         }
 
         #[test]

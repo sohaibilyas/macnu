@@ -1,3 +1,4 @@
+import { settingsIcon, systemItemIcon } from "./settings-icons";
 import { Channel, invoke as nativeInvoke } from "@tauri-apps/api/core";
 import { createSettingsPreview } from "./settings-preview";
 import { getVersion } from "@tauri-apps/api/app";
@@ -222,6 +223,9 @@ type UpdateCheck = {
 type UpdateStatus = {
   supported: boolean;
   automaticChecks: boolean;
+  automaticInstall: boolean;
+  installing: boolean;
+  error: string | null;
   checking: boolean;
   checkedAt: number | null;
   result: UpdateCheck | null;
@@ -359,7 +363,7 @@ async function initSettings(): Promise<void> {
               aria-selected="true"
               tabindex="0"
             >
-              <span aria-hidden="true">⌘</span>
+              <span aria-hidden="true">${settingsIcon("general")}</span>
               General
             </button>
             <button
@@ -370,7 +374,7 @@ async function initSettings(): Promise<void> {
               aria-selected="false"
               tabindex="-1"
             >
-              <span aria-hidden="true">★</span>
+              <span aria-hidden="true">${settingsIcon("personalization")}</span>
               Personalization
             </button>
             <button
@@ -381,7 +385,7 @@ async function initSettings(): Promise<void> {
               aria-selected="false"
               tabindex="-1"
             >
-              <span aria-hidden="true">✓</span>
+              <span aria-hidden="true">${settingsIcon("permissions")}</span>
               Permissions
             </button>
             <button
@@ -393,7 +397,7 @@ async function initSettings(): Promise<void> {
               tabindex="-1"
               hidden
             >
-              <span aria-hidden="true">↑</span>
+              <span aria-hidden="true">${settingsIcon("updates")}</span>
               Updates
             </button>
             <button
@@ -405,7 +409,7 @@ async function initSettings(): Promise<void> {
               tabindex="-1"
               hidden
             >
-              <span aria-hidden="true">◇</span>
+              <span aria-hidden="true">${settingsIcon("license")}</span>
               License
             </button>
             <div class="settings-version">Macnu</div>
@@ -419,7 +423,7 @@ async function initSettings(): Promise<void> {
             >
               <div class="settings-copy">
                 <h1>General</h1>
-                <p>Choose how Macnu looks, launches, and comes forward.</p>
+                <p>Choose how Macnu looks and opens.</p>
               </div>
               <section class="settings-group">
                 <div class="setting-row compact-setting-row">
@@ -456,7 +460,7 @@ async function initSettings(): Promise<void> {
                 <div class="setting-row compact-setting-row shortcut-row">
                   <div class="setting-label">
                     <strong>Open Macnu</strong>
-                    <small>Click the shortcut, then press a new combination.</small>
+                    <small>Click to record a new shortcut.</small>
                   </div>
                   <div class="shortcut-actions">
                     <button class="shortcut-recorder" aria-label="Change shortcut"></button>
@@ -484,7 +488,7 @@ async function initSettings(): Promise<void> {
                 <div class="setting-row compact-setting-row">
                   <div class="setting-label">
                     <strong>Search order</strong>
-                    <small>Smart orders the empty palette from the items you open.</small>
+                    <small>Smart puts frequently used items first.</small>
                   </div>
                   <div class="appearance-picker personalization-ranking" role="group" aria-label="Search order">
                     <button data-ranking-mode="smart" aria-pressed="true">Smart</button>
@@ -604,16 +608,26 @@ async function initSettings(): Promise<void> {
             >
               <div class="settings-copy">
                 <h1>Updates</h1>
-                <p>Check for signed official releases. You choose when to download and restart.</p>
+                <p>Macnu verifies every update before installing it.</p>
               </div>
               <section class="settings-group automatic-update-setting">
                 <div class="setting-row compact-setting-row">
                   <div class="setting-label">
                     <strong>Automatically check for updates</strong>
-                    <small>After launch and every six hours, even with Settings closed.</small>
+                    <small>At launch and every hour while Macnu runs.</small>
                   </div>
                   <label class="switch">
                     <input data-automatic-updates type="checkbox" aria-label="Automatically check for updates" disabled />
+                    <span></span>
+                  </label>
+                </div>
+                <div class="setting-row compact-setting-row">
+                  <div class="setting-label">
+                    <strong>Install updates automatically</strong>
+                    <small id="auto-install-hint">Download and restart Macnu after 2 minutes of inactivity.</small>
+                  </div>
+                  <label class="switch">
+                    <input data-auto-install type="checkbox" aria-label="Install updates automatically" aria-describedby="auto-install-hint" disabled />
                     <span></span>
                   </label>
                 </div>
@@ -621,7 +635,7 @@ async function initSettings(): Promise<void> {
               <p class="automatic-update-status" data-automatic-update-status role="status"></p>
               <article class="update-card" data-update-card>
                 <span class="update-state-mark" aria-hidden="true">
-                  <span class="update-state-glyph" data-update-mark>↻</span>
+                  <span class="update-state-glyph" data-update-mark>${settingsIcon("updates")}</span>
                 </span>
                 <div class="update-state-copy">
                   <strong data-update-title>Ready to check</strong>
@@ -633,15 +647,15 @@ async function initSettings(): Promise<void> {
                 <progress max="1" value="0" aria-label="Update download progress"></progress>
                 <span data-update-progress-label>Preparing update…</span>
               </div>
-              <div class="update-notes" data-update-notes-container hidden>
-                <strong>What’s new</strong>
-                <p data-update-notes></p>
-              </div>
               <div class="update-actions">
                 <button class="primary-action update-install" data-install-update hidden>
                   Download and Restart
                 </button>
                 <span class="update-panel-status" data-update-status role="status" aria-live="polite" aria-atomic="true"></span>
+              </div>
+              <div class="update-notes" data-update-notes-container hidden>
+                <strong>What’s new</strong>
+                <p data-update-notes></p>
               </div>
             </section>
 
@@ -818,6 +832,8 @@ async function initSettings(): Promise<void> {
   let updateSnapshot: UpdateStatus | null = null;
   let savingAutomaticChecks = false;
   const automaticChecksToggle = app.querySelector<HTMLInputElement>("[data-automatic-updates]")!;
+  const automaticInstallToggle = app.querySelector<HTMLInputElement>("[data-auto-install]")!;
+  const installHint = app.querySelector<HTMLElement>("#auto-install-hint")!;
   const automaticChecksStatus = app.querySelector<HTMLElement>("[data-automatic-update-status]")!;
   let updateBusy = false;
   let updateContentLength: number | null = null;
@@ -888,42 +904,67 @@ async function initSettings(): Promise<void> {
   function applyUpdateStatus(next: UpdateStatus): void {
     if (updateSnapshot && next.revision < updateSnapshot.revision) next = updateSnapshot;
     updateSnapshot = next;
-    if (!savingAutomaticChecks) automaticChecksToggle.checked = next.automaticChecks;
+    if (!savingAutomaticChecks) {
+      automaticChecksToggle.checked = next.automaticChecks;
+      automaticInstallToggle.checked = next.automaticChecks && !!next.automaticInstall;
+    }
+    automaticInstallToggle.disabled = savingAutomaticChecks || !next.supported || !next.automaticChecks;
+    installHint.textContent = next.automaticChecks
+      ? "Download and restart Macnu after 2 minutes of inactivity."
+      : "Turn on automatic checks to enable installation.";
     automaticChecksToggle.disabled = savingAutomaticChecks || !next.supported;
     updatesNav.classList.toggle("update-available", next.result?.available === true);
     updatesNav.title = next.result?.available ? "An update is available" : "";
     if (updateBusy) return;
     if (next.result) applyUpdateCheck(next.result);
-    updateCheckButton.disabled = next.checking || !next.supported;
-    updateInstallButton.disabled = next.checking;
-    updateCard.setAttribute("aria-busy", String(next.checking));
-    updateCard.classList.toggle("checking", next.checking);
-    if (next.checking) {
-      updateMark.textContent = "↻";
-      if (!next.result) updateTitle.textContent = "Checking for updates…";
+    const busy = Boolean(next.checking || next.installing);
+    updateCheckButton.disabled = busy || !next.supported;
+    updateInstallButton.disabled = busy;
+    updateCard.setAttribute("aria-busy", String(busy));
+    updateCard.classList.toggle("checking", busy);
+    if (busy) {
+      updateMark.innerHTML = settingsIcon("pending");
+      updateTitle.textContent = next.installing ? "Preparing update…" : "Checking for updates…";
+      setUpdateStatus(next.installing ? "Installation waits until Macnu is idle." : "");
+    } else if (next.error) {
+      if (!next.result?.available) {
+        updateCard.classList.remove("current");
+        updateCard.classList.add("error");
+        updateTitle.textContent = "Couldn’t check for updates";
+        updateMark.innerHTML = settingsIcon("error");
+      }
+      setUpdateStatus(next.error, true);
     } else if (!next.result) {
       updateTitle.textContent = "Ready to check";
-      updateMark.textContent = "↻";
-    }
-    if (next.checkedAt !== null && !next.checking && next.result) {
-      setUpdateStatus("Last checked " + new Date(next.checkedAt * 1000).toLocaleString() + ".");
+      updateMark.innerHTML = settingsIcon("updates");
+    } else if (next.checkedAt !== null) {
+      setUpdateStatus("Last checked " + formatLicenseDate(next.checkedAt) + ".");
     }
   }
 
-  async function refreshUpdateStatus(): Promise<void> {
+  async function refreshUpdateStatus(checkIfStale = false): Promise<void> {
     try {
-      applyUpdateStatus(await invoke<UpdateStatus>("get_update_status"));
+      const status = await invoke<UpdateStatus>("get_update_status");
+      applyUpdateStatus(status);
+      if (checkIfStale && status.revision === updateSnapshot?.revision && status.supported && status.automaticChecks && !status.installing &&
+          !status.checking && !status.result?.available &&
+          (!status.checkedAt || Date.now() / 1000 - status.checkedAt >= 60)) {
+        await checkForUpdates();
+      }
     } catch (error) {
-      console.error("Could not read update status.", error);
+      setUpdateStatus(String(error), true);
     }
   }
 
-  automaticChecksToggle.addEventListener("change", () => {
+  automaticChecksToggle.addEventListener("change", saveUpdatePreferences);
+  automaticInstallToggle.addEventListener("change", saveUpdatePreferences);
+  function saveUpdatePreferences(): void {
     const enabled = automaticChecksToggle.checked;
     savingAutomaticChecks = true;
     automaticChecksToggle.disabled = true;
+    automaticInstallToggle.disabled = true;
     automaticChecksStatus.textContent = "";
-    void invoke<UpdateStatus>("set_automatic_update_checks", { enabled })
+    void invoke<UpdateStatus>("set_automatic_update_checks", { enabled, install: enabled && automaticInstallToggle.checked })
       .then((next) => {
         savingAutomaticChecks = false;
         applyUpdateStatus(next);
@@ -932,16 +973,17 @@ async function initSettings(): Promise<void> {
         savingAutomaticChecks = false;
         automaticChecksToggle.checked = updateSnapshot?.automaticChecks ?? true;
         automaticChecksToggle.disabled = false;
+        automaticInstallToggle.checked = !!updateSnapshot?.automaticInstall;
+        automaticInstallToggle.disabled = !automaticChecksToggle.checked;
         automaticChecksStatus.textContent = String(error);
       });
-  });
+  }
 
   void currentWindow.listen<UpdateStatus>("update-status-changed", ({ payload }) => {
     applyUpdateStatus(payload);
   });
   void currentWindow.listen("show-updates", () => {
     showSettingsView("updates");
-    void refreshUpdateStatus();
   });
 
   function formatBytes(bytes: number): string {
@@ -966,7 +1008,7 @@ async function initSettings(): Promise<void> {
     updateCheckButton.textContent = "Check Again";
 
     if (!result.supported) {
-      updateMark.textContent = "—";
+      updateMark.innerHTML = settingsIcon("updates");
       updateTitle.textContent = "Updates aren’t included in this build";
       updateSummary.textContent = `Macnu ${result.currentVersion}`;
       updateInstallButton.hidden = true;
@@ -977,7 +1019,7 @@ async function initSettings(): Promise<void> {
 
     if (result.available && result.version) {
       updateCard.classList.add("available");
-      updateMark.textContent = "↑";
+      updateMark.innerHTML = settingsIcon("download");
       updateTitle.textContent = `Macnu ${result.version} is available`;
       updateSummary.textContent = `Installed version ${result.currentVersion}`;
       updateInstallButton.hidden = false;
@@ -988,17 +1030,17 @@ async function initSettings(): Promise<void> {
     }
 
     updateCard.classList.add("current");
-    updateMark.textContent = "✓";
+    updateMark.innerHTML = settingsIcon("check");
     updateTitle.textContent = "Macnu is up to date";
     updateSummary.textContent = `Version ${result.currentVersion}`;
     updateInstallButton.hidden = true;
     updateNotesContainer.hidden = true;
     updateNotes.textContent = "";
-    setUpdateStatus("Checked just now.");
+    setUpdateStatus();
   }
 
   async function checkForUpdates(manual = false): Promise<void> {
-    if (updateBusy || updateSnapshot?.checking) return;
+    if (updateBusy || updateSnapshot?.checking || updateSnapshot?.installing) return;
     setUpdateBusy(true);
     pendingUpdateVersion = null;
     updateInstallButton.hidden = true;
@@ -1006,17 +1048,23 @@ async function initSettings(): Promise<void> {
     updateProgress.hidden = true;
     updateCard.classList.remove("available", "current", "error");
     updateCard.classList.add("checking");
-    updateMark.textContent = "↻";
+    updateMark.innerHTML = settingsIcon("pending");
     updateTitle.textContent = "Checking for updates…";
     updateSummary.textContent = appVersion ? `Macnu ${appVersion}` : "Macnu";
     setUpdateStatus(manual ? "Contacting the official release feed…" : "");
 
     try {
       applyUpdateCheck(await invoke<UpdateCheck>("check_for_updates"));
+      setUpdateStatus("Last checked " + formatLicenseDate(Math.floor(Date.now() / 1000)) + ".");
     } catch (error) {
+      if (updateSnapshot?.result?.available) {
+        applyUpdateCheck(updateSnapshot.result);
+        setUpdateStatus(String(error), true);
+        return;
+      }
       updateCard.classList.remove("checking");
       updateCard.classList.add("error");
-      updateMark.textContent = "!";
+      updateMark.innerHTML = settingsIcon("error");
       updateTitle.textContent = "Couldn’t check for updates";
       updateSummary.textContent = appVersion ? `Macnu ${appVersion}` : "Your current app is unchanged.";
       updateInstallButton.hidden = true;
@@ -1027,13 +1075,13 @@ async function initSettings(): Promise<void> {
   }
 
   async function installAvailableUpdate(): Promise<void> {
-    if (updateBusy || !pendingUpdateVersion) return;
+    if (updateBusy || updateSnapshot?.installing || !pendingUpdateVersion) return;
     const expectedVersion = pendingUpdateVersion;
     setUpdateBusy(true);
     setUpdateStatus("Downloading signed update…");
     updateProgress.hidden = false;
     updateProgressBar.max = 1;
-    updateProgressBar.value = 0;
+    updateProgressBar.removeAttribute("value");
     updateProgressLabel.textContent = "Starting download…";
 
     const onEvent = new Channel<UpdateInstallEvent>();
@@ -1044,7 +1092,8 @@ async function initSettings(): Promise<void> {
           updateProgressBar.max = event.contentLength && event.contentLength > 0
             ? event.contentLength
             : 1;
-          updateProgressBar.value = 0;
+          if (event.contentLength) updateProgressBar.value = 0;
+          else updateProgressBar.removeAttribute("value");
           updateProgressLabel.textContent = event.contentLength
             ? `Downloading ${formatBytes(event.contentLength)}…`
             : "Downloading update…";
@@ -1270,12 +1319,13 @@ async function initSettings(): Promise<void> {
       button.tabIndex = selected ? 0 : -1;
     });
     app.querySelectorAll<HTMLElement>("[data-settings-panel]").forEach((panel) => {
+      if (panel.hidden && panel.dataset.settingsPanel === view) panel.scrollTop = 0;
       panel.hidden = panel.dataset.settingsPanel !== view;
     });
     if (view === "personalization") {
       void refreshPersonalizationManagers();
     }
-    if (view === "updates") void refreshUpdateStatus();
+    if (view === "updates") void refreshUpdateStatus(true);
   }
 
   function syncVisibleSurface(): void {
@@ -2102,7 +2152,7 @@ async function initSettings(): Promise<void> {
     licenseInput.value = "";
     licenseGateError.textContent = "";
     void refreshAppState();
-    void refreshUpdateStatus();
+    void refreshUpdateStatus(updatesNav.classList.contains("selected"));
   });
   void currentWindow.listen<LicenseStatus>("license-status-changed", ({ payload }) => {
     applyLicenseStatus(payload);
@@ -2297,6 +2347,13 @@ void invoke<SettingsResponse>("get_settings")
 void currentWindow.listen<string>("shortcut-changed", ({ payload }) => {
   applyShortcutDisplay(payload);
 });
+
+function menuArtwork(icon: MenuIcon): string {
+  if (icon.activationBundleId === "com.apple.MenuBarAgent" || icon.owner === "MenuBarAgent") {
+    return systemItemIcon(icon.label);
+  }
+  return icon.image ? `<img src="${escapeHtml(icon.image)}" alt="" draggable="false" />` : settingsIcon("menu");
+}
 
 function stableItemId(icon: MenuIcon): string | null {
   if (icon.isMacnu || typeof icon.itemId !== "string") return null;
@@ -3129,7 +3186,7 @@ function renderActions(): void {
             aria-label="${escapeHtml(`${action.title}${pinned ? ", pinned" : ""}`)}"
           >
             <span class="icon-frame">
-              <img src="${actionScope!.image}" alt="" draggable="false" />
+              ${menuArtwork(actionScope!)}
             </span>
             <span class="result-copy">
               <strong>${escapeHtml(action.title)}</strong>
@@ -3624,7 +3681,7 @@ function render(): void {
             )}"
           >
             <span class="icon-frame">
-              ${icon.image ? `<img src="${icon.image}" alt="" draggable="false" />` : '<span aria-hidden="true">◇</span>'}
+              ${menuArtwork(icon)}
             </span>
             <span class="result-copy">
               <strong>${escapeHtml(resultLabel)}</strong>
@@ -3822,8 +3879,13 @@ async function refreshIcons(
 
   try {
     next = await invoke<MenuResponse>("list_menu_icons", { force });
+    // A forced scan that reproduces the same nonempty catalog has settled,
+    // even if an app only provides geometry on a different monitor.
+    const stable = force && next.icons.length > 0 && responsesEqual(response, next);
     applyResponse(next, force);
-    if (next.displayId === activeDisplayId) schedulePendingGeometryRefresh(next);
+    if (next.displayId === activeDisplayId) {
+      schedulePendingGeometryRefresh(stable ? { ...next, geometryPending: false } : next);
+    }
   } catch (error) {
     next = {
       icons: [],
@@ -3924,24 +3986,23 @@ async function restorePaletteFocus(generation: number): Promise<void> {
   }, 20);
 }
 
+let blurTimer: number | undefined;
+function confirmPaletteBlur(generation: number): void {
+  window.clearTimeout(blurTimer);
+  blurTimer = window.setTimeout(async () => {
+    if (generation !== blurDismissGeneration || !pendingBlur || actionDiscoveryCount) return;
+    const [visible, focused] = await Promise.all([currentWindow.isVisible(), currentWindow.isFocused()]);
+    if (generation === blurDismissGeneration && pendingBlur && !actionDiscoveryCount && visible && !focused) {
+      await currentWindow.hide();
+    }
+  }, 140);
+}
+
 function armBlurDismissAfterDelay(generation: number): void {
   window.setTimeout(() => {
     if (generation !== blurDismissGeneration) return;
     blurDismissArmed = true;
-    if (!pendingBlur) return;
-
-    void Promise.all([
-      currentWindow.isVisible(),
-      currentWindow.isFocused(),
-    ]).then(([visible, focused]) => {
-      if (
-        generation === blurDismissGeneration &&
-        visible &&
-        !focused
-      ) {
-        void currentWindow.hide();
-      }
-    });
+    if (pendingBlur) confirmPaletteBlur(generation);
   }, 350);
 }
 
@@ -4355,7 +4416,7 @@ input.addEventListener("keydown", (event) => {
   } else if (event.key === "Enter") {
     event.preventDefault();
     event.stopPropagation();
-    activateSelected();
+    if (!event.repeat) activateSelected();
   }
 });
 
@@ -4765,6 +4826,7 @@ function applyPaletteUpdateStatus(next: UpdateStatus): void {
   paletteUpdateRevision = next.revision;
   const available = next.supported && next.result?.available === true;
   paletteSettingsButton.classList.toggle("update-available", available);
+  paletteSettingsButton.textContent = available ? "Update" : "Settings";
   paletteSettingsButton.title = available ? "An update is available" : "Settings";
   paletteSettingsButton.setAttribute("aria-label", available ? "Settings, update available" : "Settings");
 }
@@ -4964,11 +5026,8 @@ void currentWindow.onFocusChanged(({ payload: focused }) => {
   }
   if (paletteTestMode) return;
   if (actionDiscoveryCount > 0) return;
-  if (!blurDismissArmed) {
-    pendingBlur = true;
-    return;
-  }
-  void currentWindow.hide();
+  pendingBlur = true;
+  if (blurDismissArmed) confirmPaletteBlur(blurDismissGeneration);
 });
 
 }

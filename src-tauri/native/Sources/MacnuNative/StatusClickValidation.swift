@@ -66,7 +66,7 @@ func statusPopupIsOpen(
             0, max(window.bounds.minX - anchor.x, anchor.x - window.bounds.maxX)
         )
         return horizontalDistance <= 48 && window.bounds.minY <= anchor.y + 100
-            && window.bounds.minY >= anchor.y - 12
+            && window.bounds.maxY > anchor.y
             && (window.pid == itemPID || window.layer > 0)
     }
 }
@@ -110,4 +110,12 @@ func trackedPopupIsVisible(_ popup: OnScreenWindow, in windows: [OnScreenWindow]
             && abs($0.bounds.minY - popup.bounds.minY) <= 16
             && $0.bounds.intersects(popup.bounds)
     }
+}
+
+/// Lack of visibility is not evidence that a menu has closed. Some menu
+/// hosts do not publish an identifiable popup, even with AX permission.
+func confirmedPopupClosed(_ popup: OnScreenWindow?, windows: [OnScreenWindow]) -> Bool {
+    guard let popup, !windows.isEmpty else { return false }
+    // A panel can move or resize after its opening animation.
+    return !windows.contains { $0.pid == popup.pid && $0.id == popup.id }
 }

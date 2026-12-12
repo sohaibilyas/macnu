@@ -1954,3 +1954,36 @@ footer [hidden] {
   flex-basis: 0;
   margin: 0;
 }
+
+.settings-nav svg {
+  width: 14px;
+  height: 14px;
+}
+
+.settings-nav span {
+  flex-shrink: 0;
+}
+
+#general-panel .setting-row,
+.automatic-update-setting .setting-row {
+  min-height: 58px;
+  padding-block: 10px;
+}
+
+#updates-panel .update-card {
+  padding-block: 11px;
+  min-height: 68px;
+}
+
+#updates-panel .update-actions:has(.update-install[hidden]):has(.update-panel-status:empty) {
+  display: none;
+}
+
+.loader {
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .loader { animation: none; }
+}

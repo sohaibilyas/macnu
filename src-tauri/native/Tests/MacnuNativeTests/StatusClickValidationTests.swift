@@ -122,6 +122,20 @@ final class StatusClickValidationTests: XCTestCase {
         XCTAssertNil(detected([OnScreenWindow(id: 20, pid: 42, bounds: bounds)]))
     }
 
+    func testCollapseRequiresAnObservedPopupToDisappear() {
+        let bounds = CGRect(x: 800, y: 0, width: 240, height: 300)
+        let menu = OnScreenWindow(id: 21, pid: 42, bounds: bounds, layer: 101)
+        let desktop = OnScreenWindow(id: 10, pid: 12, bounds: bounds)
+        XCTAssertFalse(confirmedPopupClosed(nil, windows: [desktop]))
+        XCTAssertFalse(confirmedPopupClosed(menu, windows: []))
+        XCTAssertFalse(confirmedPopupClosed(menu, windows: [
+            OnScreenWindow(id: 21, pid: 42, bounds: bounds.offsetBy(dx: 500, dy: 42))
+        ]))
+        XCTAssertTrue(confirmedPopupClosed(menu, windows: [desktop]))
+        XCTAssertTrue(statusPopupIsOpen(windows: [menu], baseline: [], itemPID: 42,
+                                        anchor: CGPoint(x: 850, y: 17)))
+    }
+
     func testCollapseWaitsWhileTheMenuBarIsInUse() {
         XCTAssertFalse(overflowCollapseShouldWait(OverflowCollapseConditions()))
         XCTAssertTrue(overflowCollapseShouldWait(OverflowCollapseConditions(menuOpen: true)))

@@ -19,8 +19,8 @@ await page.route(/\/@tauri-apps_api_(core|window|app)\.js/, async (route) => {
     : `export const getCurrentWindow=()=>({
       label:new URL(location.href).searchParams.get("window") || "main", listen:async(name,fn)=>{window.testEvents[name]=(...args)=>{if(name==="palette-opened")window.testHidden=false;return fn(...args);};return ()=>{};},
       onCloseRequested:async()=>()=>{},
-      onThemeChanged:async()=>()=>{}, onFocusChanged:async()=>()=>{},
-      isVisible:async()=>!window.testHidden, isFocused:async()=>true,
+      onThemeChanged:async()=>()=>{}, onFocusChanged:async(fn)=>{window.testFocus=fn;return ()=>{};},
+      isVisible:async()=>!window.testHidden, isFocused:async()=>window.testFocused!==false,
       hide:async()=>{window.testHidden=true;},show:async()=>{window.testHidden=false;},setFocus:async()=>{},startDragging:async()=>{}
     });`;
   await route.fulfill({ contentType: "application/javascript", body });
@@ -62,6 +62,7 @@ await page.addInitScript(() => {
     if (command === "set_automatic_update_checks") {
       if (window.testToggleFails) throw Error("Could not save the setting.");
       window.testUpdateStatus.automaticChecks = args.enabled;
+      window.testUpdateStatus.automaticInstall = args.enabled && args.install;
       window.testUpdateStatus.revision++;
       const saved = structuredClone(window.testUpdateStatus);
       if (window.testToggleRace) {
@@ -72,7 +73,7 @@ await page.addInitScript(() => {
     }
     if (command === "check_for_updates") return structuredClone(window.testUpdateStatus.result);
     if (command === "open_update_settings") return;
-    if (command === "palette_test_mode") return true;
+    if (command === "palette_test_mode") return false;
     if (command === "active_display_menu_icons") return { response: window.testResponse, stale: false, displayId: 1 };
     if (command === "list_menu_icons") return structuredClone(window.testResponse);
     if (command === "get_catalog_customizations") return structuredClone(window.testCatalog);
@@ -355,6 +356,25 @@ try {
   await page.waitForTimeout(750);
   assert.equal(await page.evaluate(() => window.testSwitchScans), 1, "Persistent AX uncertainty must not trigger a scan loop");
   assert.equal(await search.inputValue(), "Tailscale");
+  // A transient focus change while typing must not dismiss search.
+  await page.evaluate(() => {
+    window.testFocused = false;
+    window.testFocus({ payload: false });
+    window.testFocused = true;
+    window.testFocus({ payload: true });
+  });
+  await page.waitForTimeout(220);
+  assert.equal(await page.evaluate(() => window.testHidden), false);
+  assert.equal(await search.inputValue(), "Tailscale");
+  await page.evaluate(() => {
+    window.testFocused = false;
+    window.testFocus({ payload: false });
+  });
+  await page.waitForFunction(() => window.testHidden);
+  await page.evaluate(() => {
+    window.testFocused = true;
+    window.testEvents["palette-opened"]({});
+  });
   // A background result adds a quiet indicator; it never downloads anything.
   await page.evaluate(() => {
     window.testUpdateStatus = { supported: true, automaticChecks: true, checking: false,
@@ -396,9 +416,16 @@ try {
   const automatic = page.locator("[data-automatic-updates]");
   await page.waitForFunction(() => document.querySelector("[data-automatic-updates]").checked);
   assert.match(await page.locator("[data-update-status]").textContent(), /Last checked/);
+  assert.equal(await page.evaluate(() => window.testCalls.filter(x => x.command === "check_for_updates").length), 1);
+  const autoInstall = page.locator("[data-auto-install]");
+  assert.equal(await autoInstall.isChecked(), false);
+  await autoInstall.check();
+  await page.waitForFunction(() => window.testUpdateStatus.automaticInstall);
   await automatic.uncheck();
   await page.waitForFunction(() => !window.testUpdateStatus.automaticChecks);
   assert.equal(await automatic.isChecked(), false);
+  assert.equal(await autoInstall.isChecked(), false);
+  assert.equal(await autoInstall.isDisabled(), true);
   await page.locator("[data-check-updates]").click();
   await page.waitForFunction(() => window.testCalls.some(x => x.command === "check_for_updates"));
   assert.equal(await automatic.isChecked(), false, "Manual check must not re-enable automatic checks");
@@ -438,5 +465,5 @@ try {
   await page.screenshot({ path: "/tmp/macnu-v0.5.2-update-actions.png", scale: "css" });
   await verifyDesignSystem(page);
   assert.deepEqual(errors, []);
-  console.log("Browser checks passed: grid/list, navigation, status, Macnu title, Actions, pin identity, unavailable app, reopen-to-menu, activation errors and stale replies, provisional monitor cache, focus settling, automatic-update controls, manual-only installation, and update indicators.");
+  console.log("Browser checks passed: grid/list, navigation, status, Macnu title, Actions, pin identity, unavailable app, reopen-to-menu, activation errors and stale replies, provisional monitor cache, focus settling, automatic-update controls, opt-in installation, and update indicators.");
 } finally { await browser.close(); }

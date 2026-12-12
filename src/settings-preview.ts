@@ -22,7 +22,7 @@ export async function createSettingsPreview(
     notes: "Sample release notes for comparing the update controls. No update will be installed.",
   };
   const updates = {
-    supported: true, automaticChecks: true, checking: false,
+    supported: true, automaticChecks: true, automaticInstall: false, installing: false, error: null, checking: false,
     checkedAt: null as number | null, result, revision: 0,
   };
   const invoke: Invoke = async <T>(command: string, args?: Parameters<Invoke>[1], options?: Parameters<Invoke>[2]): Promise<T> => {
@@ -38,6 +38,7 @@ export async function createSettingsPreview(
         return structuredClone(updates) as T;
       case "set_automatic_update_checks":
         updates.automaticChecks = Boolean((args as { enabled?: boolean })?.enabled);
+        updates.automaticInstall = updates.automaticChecks && Boolean((args as {install?: boolean})?.install);
         updates.revision++;
         return structuredClone(updates) as T;
       case "check_for_updates":

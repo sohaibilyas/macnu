@@ -1,6 +1,6 @@
 // Wall-clock deadlines include time spent asleep. The worker polls every 30s;
 // no menu catalog, UI thread, or network reachability observer is involved.
-pub(crate) const CHECK_INTERVAL: u64 = 6 * 60 * 60;
+pub(crate) const CHECK_INTERVAL: u64 = 60 * 60;
 pub(crate) const STARTUP_DELAY: u64 = 30;
 
 #[derive(Debug)]
@@ -63,7 +63,7 @@ impl UpdateSchedule {
 mod tests {
     use super::*;
     #[test]
-    fn startup_then_six_hours() {
+    fn startup_then_hourly() {
         let mut schedule = UpdateSchedule::new(100, true);
         assert!(!schedule.due(129));
         assert!(schedule.due(130));

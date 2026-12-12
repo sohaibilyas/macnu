@@ -2514,6 +2514,7 @@ private struct OverflowCollapseContext {
     let hostPID: pid_t
     let baseline: Set<CGWindowID>
     var anchor: CGPoint
+    var popup: OnScreenWindow?
     let display: CGRect
 }
 
@@ -2533,6 +2534,10 @@ private func suspendOverflowCollapse() -> (owed: Bool, context: OverflowCollapse
     overflowCollapseStateLock.lock()
     defer { overflowCollapseStateLock.unlock() }
     overflowCollapseGeneration &+= 1
+    defer {
+        overflowExpandedByMacnu = false
+        overflowCollapseStoredContext = nil
+    }
     return (overflowExpandedByMacnu, overflowCollapseStoredContext)
 }
 
@@ -2585,12 +2590,14 @@ private func overflowCollapseConditions(
     _ context: OverflowCollapseContext
 ) -> OverflowCollapseConditions {
     let pointer = CGEvent(source: nil)?.location
+    let windows = onScreenWindows()
     return OverflowCollapseConditions(
-        menuOpen: statusPopupIsOpen(
-            windows: onScreenWindows(), baseline: context.baseline,
+        menuOpen: !confirmedPopupClosed(context.popup, windows: windows) || statusPopupIsOpen(
+            windows: windows, baseline: context.baseline,
             itemPID: context.itemPID, anchor: context.anchor
         ),
-        launcherActive: NSRunningApplication.current.isActive,
+        launcherActive: NSRunningApplication.current.isActive
+            || windows.contains { $0.pid == ProcessInfo.processInfo.processIdentifier },
         mouseDown: CGEventSource.buttonState(.combinedSessionState, button: .left)
             || CGEventSource.buttonState(.combinedSessionState, button: .right),
         pointerInMenuBar: pointer.map {
@@ -2601,7 +2608,8 @@ private func overflowCollapseConditions(
 
 /// Clicks the overflow control once, only if the bar is still expanded.
 private func collapseOverflowIfExpanded(_ context: OverflowCollapseContext) -> String {
-    guard overflowItemIsExposed(context) else { return "already collapsed" }
+    guard !overflowCollapseShouldWait(overflowCollapseConditions(context)),
+          overflowItemIsExposed(context) else { return "menu busy or already collapsed" }
     let controls = accessibilityElements(
         from: attribute(kAXChildrenAttribute, from: context.window)
     ).filter {
@@ -2700,7 +2708,7 @@ private func activateHostedStatusItem(
             CGWarpMouseCursorPosition(restore)
         }
         if revealedOverflow || inheritedCollapse.owed,
-           let context = collapseContext ?? inheritedCollapse.context {
+           let context = collapseContext ?? inheritedCollapse.context, context.popup != nil {
             trace.append("collapse armed")
             armOverflowCollapse(context)
         }
@@ -2808,8 +2816,10 @@ private func activateHostedStatusItem(
     collapseContext?.anchor = point
     trace.append("clicking \(point)")
     guard click(at: point) else { return nil }
+    let observed = popup ?? waitForOpenedPopup(since: baseline, targetPID: candidate.pid, anchor: point)
+    collapseContext?.popup = observed
     return AccessibilityActivationResult(action: nil, usedProcessTargetedClick: false,
-        observedPopup: popup == nil ? waitForOpenedPopup(since: baseline, targetPID: candidate.pid, anchor: point) : nil,
+        observedPopup: observed,
         usedVisibleClick: true)
 }
 
@@ -3549,6 +3559,16 @@ public func macnuSaveLicenseRecordJSON(
 @_cdecl("macnu_delete_license_record")
 public func macnuDeleteLicenseRecord() -> Int32 {
     deleteKeychainData(account: licenseRecordAccount) ? 0 : 2
+}
+
+@_cdecl("macnu_idle_for_update")
+public func macnuIdleForUpdate() -> Bool {
+    guard let anyEvent = CGEventType(rawValue: UInt32.max) else { return false }
+    let idle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: anyEvent)
+    activationSessionLock.lock()
+    defer { activationSessionLock.unlock() }
+    return idle.isFinite && idle >= 120 && lastActivationSession == nil
+        && !NSRunningApplication.current.isActive
 }
 
 @_cdecl("macnu_active_display_id")

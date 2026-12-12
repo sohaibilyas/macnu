@@ -667,6 +667,8 @@ struct Preferences {
     #[serde(default = "default_true")]
     automatic_update_checks: bool,
     #[serde(default)]
+    automatic_update_install: bool,
+    #[serde(default)]
     onboarding_completed: bool,
     #[serde(default)]
     ranking_mode: RankingMode,
@@ -680,6 +682,7 @@ impl Default for Preferences {
             version: PREFERENCES_STATE_VERSION,
             shortcut: DEFAULT_SHORTCUT.to_string(),
             automatic_update_checks: true,
+            automatic_update_install: false,
             onboarding_completed: false,
             ranking_mode: RankingMode::Smart,
             personalize_per_display: true,
@@ -958,6 +961,8 @@ unsafe extern "C" {
     fn macnu_license_record_status() -> i32;
     fn macnu_save_license_record_json(record_json: *const c_char) -> i32;
     fn macnu_delete_license_record() -> i32;
+    #[cfg(feature = "official-distribution")]
+    fn macnu_idle_for_update() -> bool;
     fn macnu_active_display_id() -> u32;
     fn macnu_active_menu_signature(display_id: u32) -> u64;
     fn macnu_screen_capture_granted() -> bool;
@@ -3179,6 +3184,7 @@ fn set_automatic_update_checks(
     app: AppHandle,
     window: WebviewWindow,
     enabled: bool,
+    install: Option<bool>,
     state: State<'_, PreferencesState>,
 ) -> Result<app_updater::UpdateStatus, String> {
     if window.label() != "settings" {
@@ -3186,7 +3192,7 @@ fn set_automatic_update_checks(
     }
     #[cfg(feature = "source-build")]
     {
-        let _ = (enabled, state);
+        let _ = (enabled, install, state);
         app_updater::get_update_status(app, window)
     }
     #[cfg(feature = "official-distribution")]
@@ -3201,9 +3207,15 @@ fn set_automatic_update_checks(
             .map_err(|_| "The settings are unavailable.")?;
         let mut updated = preferences.clone();
         updated.automatic_update_checks = enabled;
+        updated.automatic_update_install =
+            enabled && install.unwrap_or(updated.automatic_update_install);
         persist_preferences(state.inner(), &updated)?;
         *preferences = updated;
-        app_updater::configure_automatic_checks(&app, enabled)?;
+        app_updater::configure_automatic_checks(
+            &app,
+            enabled,
+            preferences.automatic_update_install,
+        )?;
         app_updater::get_update_status(app, window)
     }
 }
@@ -4835,18 +4847,12 @@ fn toggle_palette(app: &tauri::AppHandle) {
     let _ = window.set_focus();
     let _ = window.emit("palette-opened", ());
 
-    // Status-item apps can deliver a final focus transition after their popup
-    // has visually closed. Reassert Macnu once that short animation window
-    // has passed so a single shortcut press always leaves the palette active.
+    // Recheck geometry without activating the app again. A late activation
+    // can steal focus from the menu the user just selected and dismiss it.
     let refocus_window = window.clone();
     thread::spawn(move || {
         thread::sleep(Duration::from_millis(180));
         if refocus_window.is_visible().unwrap_or(false) {
-            #[cfg(target_os = "macos")]
-            unsafe {
-                macnu_activate_application();
-            }
-            let _ = refocus_window.set_focus();
             // macOS may move menu extras only after this focus transition.
             let _ = refocus_window.emit("palette-display-settled", ());
         }
@@ -5476,6 +5482,7 @@ mod tests {
     fn automatic_update_preference_defaults_on_and_preserves_opt_out() {
         let legacy = decode_preferences(r#"{"shortcut":"Command+Semicolon"}"#);
         assert!(legacy.value.automatic_update_checks);
+        assert!(!legacy.value.automatic_update_install);
         let mut preferences = Preferences::default();
         preferences.automatic_update_checks = false;
         let decoded = decode_preferences(&serde_json::to_string(&preferences).unwrap());
