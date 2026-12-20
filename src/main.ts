@@ -3202,7 +3202,6 @@ function renderActions(): void {
             aria-pressed="${pinned}"
             aria-keyshortcuts="Meta+P"
             aria-label="${pinned ? "Unpin" : "Pin"} ${escapeHtml(action.title)}"
-            title="${pinned ? "Unpin action" : "Pin action"} (⌘P)"
           >
             ${bookmarkIconMarkup()}
           </button>
@@ -3623,7 +3622,6 @@ function render(): void {
                 data-customize-saved-action="${escapeHtml(entry.savedAction.id)}"
                 aria-label="Customize pinned action ${escapeHtml(entry.originalLabel)}"
                 aria-keyshortcuts="Meta+E"
-                title="Customize pinned action"
               >•••</button>
             `
           : itemId
@@ -3635,7 +3633,6 @@ function render(): void {
                 data-customize-item="${escapeHtml(itemId)}"
                 aria-label="Customize ${escapeHtml(entry.originalLabel)}"
                 aria-keyshortcuts="Meta+E"
-                title="Customize ${escapeHtml(entry.originalLabel)}"
               >•••</button>
             `
             : "";
@@ -3656,7 +3653,6 @@ function render(): void {
                 aria-pressed="${entry.favorite}"
                 aria-keyshortcuts="Meta+P"
                 aria-label="${entry.favorite ? "Unpin" : "Pin"} ${escapeHtml(resultLabel)}"
-                title="${entry.favorite ? "Unpin" : "Pin"} ${escapeHtml(resultLabel)} (⌘P)"
                 ${itemPinSavingId === itemId ? 'disabled aria-busy="true"' : ""}
               >${bookmarkIconMarkup()}</button>
             `
@@ -3671,7 +3667,6 @@ function render(): void {
           <button
             type="button"
             class="result menu-result ${personalizationTail ? "has-tail" : ""} ${entry.kind === "action" ? "saved-action-result" : ""} ${index === selectedIndex ? "selected" : ""}"
-            title="${escapeHtml(`${resultLabel}${context ? ` — ${context}` : ""}`)}"
             data-index="${index}"
             tabindex="-1"
             aria-label="${escapeHtml(

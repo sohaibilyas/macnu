@@ -700,6 +700,12 @@ body,
   white-space: nowrap;
 }
 
+/* Expand clipped previews inside the palette so they disappear with it. */
+.menu-result:hover .result-copy small {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .result-copy strong {
   font-size: 13px;
   font-weight: 590;

@@ -41,6 +41,22 @@ final class StatusClickValidationTests: XCTestCase {
         XCTAssertNil(statusClickRestorationPoint(original: original, current: original, posted: clicked))
     }
 
+    func testRestorationSendsMouseMovementOnlyWhenMacnuStillOwnsThePointer() throws {
+        let original = CGPoint(x: 365, y: 580)
+        let clicked = CGPoint(x: 1074, y: 16.5)
+        let event = try XCTUnwrap(statusClickRestorationEvent(
+            original: original, current: clicked, posted: clicked, mouseDown: false
+        ))
+        XCTAssertEqual(event.type, .mouseMoved)
+        XCTAssertEqual(event.location, original)
+        XCTAssertNil(statusClickRestorationEvent(
+            original: original, current: clicked, posted: clicked, mouseDown: true
+        ))
+        XCTAssertNil(statusClickRestorationEvent(
+            original: original, current: CGPoint(x: 600, y: 140), posted: clicked, mouseDown: false
+        ))
+    }
+
     func testCollapsedItemsStackedUnderTheOverflowControlAreRevealed() {
         // Frames reported by macOS 27 with the menu bar collapsed.
         let control = CGRect(x: 871, y: 1, width: 17.5, height: 30)

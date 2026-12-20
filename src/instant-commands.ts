@@ -191,9 +191,17 @@ export function stableSavedActionResultId(
   return `action:${stablePart(action.parentItemId)}:${stablePart(action.id)}`;
 }
 
+// Some status items use a running notice as their accessibility label.
+// Keep the native label for search, identity and activation.
+function menuDisplayName(item: LiveMenuItemView): string {
+  const owner = item.owner.trim();
+  const running = item.label.trim().match(/^(.+?) (?:service )?is running\.?$/i);
+  return running && running[1].toLowerCase() === owner.toLowerCase() ? owner : item.label;
+}
+
 export function menuItemResultLabel(item: LiveMenuItemView): string {
   if (item.isMacnu) return "Macnu";
-  return trimmed(item.alias) || (menuStatus(item.label, item.owner) ? item.owner : item.label);
+  return trimmed(item.alias) || (menuStatus(item.label, item.owner) ? item.owner : menuDisplayName(item));
 }
 
 export function savedActionResultLabel(action: SavedActionView): string {
@@ -217,7 +225,7 @@ export function menuItemResultContext(item: LiveMenuItemView): string | null {
   const status = menuStatus(item.label, item.owner);
   if (status) return uniqueContext([item.owner, status], label).join(" · ") || null;
   const parts = trimmed(item.alias)
-    ? [item.label, item.owner]
+    ? [menuDisplayName(item), item.owner]
     : [item.owner];
   const context = uniqueContext(parts, label);
   return context.length ? context.join(" · ") : null;
@@ -556,7 +564,7 @@ export function buildPaletteResults<TItem extends LiveMenuItemView>(
       item,
       itemId,
       label: menuItemResultLabel(item),
-      originalLabel: item.label,
+      originalLabel: menuDisplayName(item),
       owner: item.owner,
       context: menuItemResultContext(item),
       favorite: item.favorite === true,

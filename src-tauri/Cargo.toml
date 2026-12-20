@@ -1,6 +1,6 @@
 [package]
 name = "macnu"
-version = "0.5.11"
+version = "0.5.12"
 description = "A fast, searchable launcher for crowded macOS menu bars"
 authors = ["Sohaib Ilyas"]
 edition = "2021"

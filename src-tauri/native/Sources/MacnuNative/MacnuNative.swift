@@ -2495,9 +2495,19 @@ private func postVisibleStatusClick(at point: CGPoint) -> Bool {
               mouseCursorPosition: point, mouseButton: .left) else { return false }
     configurePlainMenuClick(down)
     configurePlainMenuClick(up)
+    let original = CGEvent(source: nil)?.location
     down.post(tap: .cghidEventTap)
     Thread.sleep(forTimeInterval: 0.035)
     up.post(tap: .cghidEventTap)
+    // Return after each click, before waiting for a menu or the overflow
+    // animation. Otherwise a different icon can slide under the pointer.
+    Thread.sleep(forTimeInterval: 0.015)
+    if let original, let current = CGEvent(source: nil)?.location {
+        let mouseDown = CGEventSource.buttonState(.combinedSessionState, button: .left)
+            || CGEventSource.buttonState(.combinedSessionState, button: .right)
+        statusClickRestorationEvent(original: original, current: current,
+            posted: point, mouseDown: mouseDown)?.post(tap: .cghidEventTap)
+    }
     return true
 }
 
@@ -2630,15 +2640,7 @@ private func collapseOverflowIfExpanded(_ context: OverflowCollapseContext) -> S
         && actualPID == context.hostPID
         && (frame(of: actual).map { statusFramesMatch($0, bounds) } ?? false))
     guard hitIsControl else { return "overflow control not hit" }
-    let originalPointer = CGEvent(source: nil)?.location
     guard postVisibleStatusClick(at: centre) else { return "click failed" }
-    Thread.sleep(forTimeInterval: 0.05)
-    if let originalPointer, let current = CGEvent(source: nil)?.location,
-       let restore = statusClickRestorationPoint(
-           original: originalPointer, current: current, posted: centre
-       ) {
-        CGWarpMouseCursorPosition(restore)
-    }
     return "collapsed"
 }
 
@@ -2698,15 +2700,7 @@ private func activateHostedStatusItem(
     let inheritedCollapse = suspendOverflowCollapse()
     var revealedOverflow = false
     var collapseContext: OverflowCollapseContext?
-    let originalPointer = CGEvent(source: nil)?.location
-    var lastPostedPoint: CGPoint?
     defer {
-        if let originalPointer, let lastPostedPoint,
-           let current = CGEvent(source: nil)?.location,
-           let restore = statusClickRestorationPoint(original: originalPointer,
-               current: current, posted: lastPostedPoint) {
-            CGWarpMouseCursorPosition(restore)
-        }
         if revealedOverflow || inheritedCollapse.owed,
            let context = collapseContext ?? inheritedCollapse.context, context.popup != nil {
             trace.append("collapse armed")
@@ -2740,11 +2734,6 @@ private func activateHostedStatusItem(
             anchor: CGPoint(x: candidate.frame.midX, y: candidate.frame.midY),
             display: display
         )
-    }
-    func click(at point: CGPoint) -> Bool {
-        guard postVisibleStatusClick(at: point) else { return false }
-        lastPostedPoint = point
-        return true
     }
     func hit(at point: CGPoint) -> AXUIElement? {
         var element: AXUIElement?
@@ -2797,7 +2786,7 @@ private func activateHostedStatusItem(
             return nil
         }
         trace.append("revealing")
-        guard click(at: CGPoint(x: bounds.midX, y: bounds.midY)) else { return nil }
+        guard postVisibleStatusClick(at: CGPoint(x: bounds.midX, y: bounds.midY)) else { return nil }
         revealedOverflow = true
         // The bar animates open. Wait until the item reports the same
         // clickable point twice so the click cannot land mid-animation.
@@ -2815,7 +2804,7 @@ private func activateHostedStatusItem(
     if let popup, !trackedPopupIsVisible(popup, in: onScreenWindows()) { return nil }
     collapseContext?.anchor = point
     trace.append("clicking \(point)")
-    guard click(at: point) else { return nil }
+    guard postVisibleStatusClick(at: point) else { return nil }
     let observed = popup ?? waitForOpenedPopup(since: baseline, targetPID: candidate.pid, anchor: point)
     collapseContext?.popup = observed
     return AccessibilityActivationResult(action: nil, usedProcessTargetedClick: false,

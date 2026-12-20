@@ -30,6 +30,22 @@ describe("truthful status previews", () => {
       expect(menuItemResultContext(item)).toBe(label);
     },
   );
+  it.each(["RustDesk Service is running", "RustDesk is running."])(
+    "hides redundant status text in %s without changing the native activation target", (label) => {
+      const item = { owner: "RustDesk", label, itemId: "a" };
+      const opts = { query: "rust", mode: "menuBar" as const, now: 0 };
+      expect(buildPaletteResults([item], {}, opts)[0]).toMatchObject({
+        label: "RustDesk", context: null, originalLabel: "RustDesk", item: { label },
+      });
+      expect(menuItemResultContext({ ...item, alias: "Remote" })).toBe("RustDesk");
+      expect(menuItemResultLabel({ ...item, alias: "Remote" })).toBe("Remote");
+    },
+  );
+  it("keeps specific service names and negative states", () => {
+    for (const label of ["Backup is running", "Sync is not running", "Sync service is running slowly"]) {
+      expect(menuItemResultLabel({ owner: "Sync", label })).toBe(label);
+    }
+  });
   it("preserves ordinary labels and does not guess VPN or connection states", () => {
     expect(menuStatus("Now Playing", "Control Centre")).toBeNull();
     expect(menuStatus("Battery 80%", "Control Centre")).toBeNull();

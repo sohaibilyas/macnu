@@ -54,6 +54,18 @@ func statusClickRestorationPoint(original: CGPoint, current: CGPoint, posted: CG
     return original
 }
 
+// A silent cursor warp can leave AppKit tracking a hover on the status
+// item, with its tooltip following the pointer back into the workspace.
+func statusClickRestorationEvent(
+    original: CGPoint, current: CGPoint, posted: CGPoint, mouseDown: Bool
+) -> CGEvent? {
+    guard !mouseDown, let destination = statusClickRestorationPoint(
+        original: original, current: current, posted: posted
+    ) else { return nil }
+    return CGEvent(mouseEventSource: nil, mouseType: .mouseMoved,
+                   mouseCursorPosition: destination, mouseButton: .left)
+}
+
 /// Whether a window that appeared after activation is the menu or popover
 /// Macnu opened: it hangs below the item and belongs to the item's app or
 /// floats above normal windows. Ordinary windows opened elsewhere are ignored.

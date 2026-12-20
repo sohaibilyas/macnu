@@ -40,10 +40,11 @@ await page.addInitScript(() => {
   });
   window.testResponse = {
     displayKey, displayId: 1, screenCaptureDenied: true, accessibilityDenied: false, error: null,
-    icons: ["Tailscale", "Monitor", "Pretty Timezones", "BetterDisplay", "ChatGPT", "Macnu", "Scroll Reverser", "A Very Long Application Name"].map(icon),
+    icons: ["Tailscale", "Monitor", "Pretty Timezones", "BetterDisplay", "ChatGPT", "Macnu", "RustDesk", "A Very Long Application Name"].map(icon),
   };
   window.testResponse.icons[1].label = "CPU 28%, Memory 76%, Network ↑6.9 KB/s";
   window.testResponse.icons[0].itemId = "v1.item-label-role.YXBw.bGFiZWw.cm9sZQ";
+  window.testResponse.icons[6].label = "RustDesk Service is running";
   window.testResponse.icons[5].isMacnu = true;
   window.testResponse.icons[5].label = "Macnu — Command+Semicolon";
   window.testCatalog = { displayKey, rankingMode: "menuBar", personalizePerDisplay: true, items: {}, savedActions: {}, pinnedApps: {} };
@@ -112,9 +113,16 @@ try {
   const columns = await page.locator(".results").evaluate(el => getComputedStyle(el).gridTemplateColumns.split(" ").length);
   await search.press("ArrowDown");
   assert.equal(await page.locator(".result-row.selected").getAttribute("data-index"), String(Math.min(8, initialIndex + 1 + columns)));
+  await search.fill("RustDesk");
+  await rows.first().locator(".menu-result").hover();
+  assert.equal(await rows.first().locator("[title]").count(), 0);
+  assert.equal(await rows.first().locator(".result-copy").innerText(), "RustDesk");
+  assert.equal(await rows.first().locator(".menu-result").getAttribute("aria-label"), "RustDesk");
   await search.fill("Monitor");
   assert.equal(await rows.count(), 1);
   assert.match(await rows.first().innerText(), /CPU 28%/);
+  await rows.first().locator(".menu-result").hover();
+  assert.equal(await rows.first().locator(".result-copy small").evaluate(el => el.scrollWidth <= el.clientWidth), true);
   await search.press("Tab");
   await page.locator(".action-result").first().waitFor();
   assert.equal(await search.getAttribute("placeholder"), "Search Monitor actions…");
